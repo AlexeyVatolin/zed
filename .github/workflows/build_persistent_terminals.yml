@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 10
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -41,11 +41,11 @@ jobs:
           done
           echo 'No stable Xcode provides macOS SDK 26 or newer' >&2
           exit 1
-      - name: Build Zed Custom for Apple silicon
+      - name: Build the Zed preview for Apple silicon
         run: |
-          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/workflows/build_persistent_terminals.yml'
-          git rev-parse HEAD^ > source-commit.txt
-          printf 'nightly\n' > crates/zed/RELEASE_CHANNEL
+          source_commit=32dd55dcc2275d2bf85e837d2ed49bc254bc68e1
+          git diff --exit-code "$source_commit" HEAD -- . ':(exclude).github/workflows/build_persistent_terminals.yml'
+          git rev-parse "$source_commit" > source-commit.txt
           ./script/bundle-mac aarch64-apple-darwin
       - name: Verify the app and bundled PTY host
         run: |
@@ -55,7 +55,7 @@ jobs:
           mkdir -p "$mount"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
           trap 'hdiutil detach "$mount"' EXIT
-          app="$mount/Zed Custom.app"
+          app="$mount/Zed Dev.app"
           lipo "$app/Contents/MacOS/zed" -verify_arch arm64
           lipo "$app/Contents/MacOS/zed-pty-host" -verify_arch arm64
           codesign --verify --deep --strict "$app"
