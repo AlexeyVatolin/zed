@@ -3529,6 +3529,8 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
     });
     let now = Utc::now();
     let metadata = TerminalThreadMetadata {
+        pty_session_id: None,
+        agent_session: None,
         terminal_id,
         title: "Dev Server".into(),
         custom_title: None,
@@ -4650,7 +4652,9 @@ async fn test_agent_panel_terminal_notifications_update_sidebar(cx: &mut TestApp
 }
 
 #[gpui::test]
-async fn test_terminal_manual_unread_survives_refresh_until_sidebar_activation(cx: &mut TestAppContext) {
+async fn test_terminal_manual_unread_survives_refresh_until_sidebar_activation(
+    cx: &mut TestAppContext,
+) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -4689,30 +4693,28 @@ async fn test_terminal_manual_unread_survives_refresh_until_sidebar_activation(c
                     .any(|terminal| terminal.has_notification)
             );
         });
-        sidebar
-            .update_in(cx, |sidebar, window, cx| {
-                let terminal = sidebar
-                    .contents
-                    .entries
-                    .iter()
-                    .find_map(|entry| match entry {
-                        ListEntry::Terminal(terminal)
-                            if terminal.metadata.terminal_id == terminal_id =>
-                        {
-                            Some(terminal.clone())
-                        }
-                        _ => None,
-                    })
-                    .expect("terminal row");
-                sidebar.activate_terminal_entry(
-                    terminal.metadata,
-                    terminal.workspace,
-                    false,
-                    window,
-                    cx,
-                );
-            })
-            .expect("activate terminal from sidebar");
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            let terminal = sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Terminal(terminal)
+                        if terminal.metadata.terminal_id == terminal_id =>
+                    {
+                        Some(terminal.clone())
+                    }
+                    _ => None,
+                })
+                .expect("terminal row");
+            sidebar.activate_terminal_entry(
+                terminal.metadata,
+                terminal.workspace,
+                false,
+                window,
+                cx,
+            );
+        });
         cx.run_until_parked();
         sidebar.read_with(cx, |sidebar, _cx| {
             assert!(!sidebar.contents.notified_terminals.contains(&terminal_id));
@@ -4835,6 +4837,8 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
 
     let created_at = chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap();
     let metadata = TerminalThreadMetadata {
+        pty_session_id: None,
+        agent_session: None,
         terminal_id,
         title: "Feature Terminal".into(),
         custom_title: None,
@@ -4943,6 +4947,8 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
     let worktree_folder_paths =
         PathList::new(&[PathBuf::from("/worktrees/project/feature-a/project")]);
     let metadata = TerminalThreadMetadata {
+        pty_session_id: None,
+        agent_session: None,
         terminal_id,
         title: "Feature Terminal".into(),
         custom_title: None,
@@ -5220,6 +5226,8 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
     let worktree_folder_paths =
         PathList::new(&[PathBuf::from("/worktrees/project/feature-a/project")]);
     let metadata = TerminalThreadMetadata {
+        pty_session_id: None,
+        agent_session: None,
         terminal_id,
         title: "Feature Terminal".into(),
         custom_title: None,
@@ -18274,6 +18282,9 @@ fn save_terminal_metadata_with_main_paths(
         TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
             store.save(
                 TerminalThreadMetadata {
+                    pty_session_id: None,
+                    agent_session: None,
+                    herdr_session: None,
                     terminal_id: agent_ui::TerminalId::test_new(),
                     title: title.into(),
                     custom_title: None,

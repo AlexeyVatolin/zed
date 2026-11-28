@@ -2,6 +2,8 @@
 use std::num::NonZeroU32;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::time::Instant;
 use std::{borrow::Cow, io, ops::RangeInclusive, path::PathBuf, sync::Arc};
 
 mod hyperlinks;
@@ -58,6 +60,15 @@ pub(super) type AlacrittyHyperlink = AlacHyperlink;
 pub(super) struct ZedListener {
     sender: UnboundedSender<PtyEvent>,
     generation: u64,
+    #[cfg(unix)]
+    replay: Option<Arc<parking_lot::Mutex<ReplayEvents>>>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+pub(super) struct ReplayEvents {
+    pub(super) active: bool,
+    pub(super) title: Option<TerminalBackendEvent>,
 }
 
 #[derive(Clone, Debug)]
@@ -85,28 +96,53 @@ impl From<&AlacrittyPty> for ProcessIdGetter {
     }
 }
 
-pub(super) struct PtySender {
-    notifier: Notifier,
+pub(super) enum PtySender {
+    Local(Notifier),
+    #[cfg(unix)]
+    Hosted(crate::pty_host::HostedPtySender),
 }
 
 impl PtySender {
     pub(super) fn notify(&self, input: impl Into<Cow<'static, [u8]>>) {
-        self.notifier.notify(input);
+        match self {
+            Self::Local(notifier) => notifier.notify(input),
+            #[cfg(unix)]
+            Self::Hosted(host) => host.write_input(&input.into()),
+        }
     }
 
     pub(super) fn resize(&self, bounds: TerminalBounds) {
-        if let Err(error) = self
-            .notifier
-            .0
-            .send(Msg::Resize(window_size_from_terminal_bounds(bounds)))
-        {
-            log::error!("failed to resize alacritty pty: {error}");
+        match self {
+            Self::Local(notifier) => {
+                if let Err(error) = notifier
+                    .0
+                    .send(Msg::Resize(window_size_from_terminal_bounds(bounds)))
+                {
+                    log::error!("failed to resize alacritty pty: {error}");
+                }
+            }
+            #[cfg(unix)]
+            Self::Hosted(host) => host.resize(bounds),
         }
     }
 
     pub(super) fn shutdown(&self) {
-        if let Err(error) = self.notifier.0.send(Msg::Shutdown) {
-            log::debug!("failed to shut down alacritty pty loop: {error}");
+        match self {
+            Self::Local(notifier) => {
+                if let Err(error) = notifier.0.send(Msg::Shutdown) {
+                    log::debug!("failed to shut down alacritty pty loop: {error}");
+                }
+            }
+            #[cfg(unix)]
+            Self::Hosted(host) => host.detach(),
+        }
+    }
+
+    pub(super) fn clear_hosted(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            #[cfg(unix)]
+            Self::Hosted(host) => host.clear(),
         }
     }
 }
@@ -195,14 +231,46 @@ pub(super) fn new_term(
     alternate_scroll: AlternateScroll,
     generation: u64,
 ) -> Arc<AlacrittyTermLock> {
-    let mut term = Term::new(
-        config.clone(),
-        &bounds,
+    new_term_with_listener(
+        config,
+        bounds,
         ZedListener {
             sender: events_tx,
             generation,
+            #[cfg(unix)]
+            replay: None,
         },
-    );
+        alternate_scroll,
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn new_hosted_term(
+    config: &AlacrittyTermConfig,
+    bounds: TerminalBounds,
+    events_tx: UnboundedSender<PtyEvent>,
+    alternate_scroll: AlternateScroll,
+    replay: Arc<parking_lot::Mutex<ReplayEvents>>,
+) -> Arc<AlacrittyTermLock> {
+    new_term_with_listener(
+        config,
+        bounds,
+        ZedListener {
+            sender: events_tx,
+            generation: 0,
+            replay: Some(replay),
+        },
+        alternate_scroll,
+    )
+}
+
+fn new_term_with_listener(
+    config: &AlacrittyTermConfig,
+    bounds: TerminalBounds,
+    listener: ZedListener,
+    alternate_scroll: AlternateScroll,
+) -> Arc<AlacrittyTermLock> {
+    let mut term = Term::new(config.clone(), &bounds, listener);
 
     if let AlternateScroll::Off = alternate_scroll {
         term.unset_private_mode(PrivateMode::Named(NamedPrivateMode::AlternateScroll));
@@ -222,6 +290,8 @@ pub(super) fn spawn_event_loop(
         ZedListener {
             sender: events_tx,
             generation: 0,
+            #[cfg(unix)]
+            replay: None,
         },
         pty,
         drain_on_exit,
@@ -231,9 +301,7 @@ pub(super) fn spawn_event_loop(
     let pty_tx = event_loop.channel();
     let _io_thread = event_loop.spawn();
 
-    Ok(PtySender {
-        notifier: Notifier(pty_tx),
-    })
+    Ok(PtySender::Local(Notifier(pty_tx)))
 }
 
 pub(super) fn resize(term: &mut AlacrittyTerm, bounds: TerminalBounds) {
@@ -275,6 +343,22 @@ impl OutputParser {
 
     pub(super) fn advance(&mut self, term: &mut AlacrittyTerm, bytes: &[u8]) {
         self.0.advance(term, bytes);
+    }
+
+    #[cfg(unix)]
+    pub(super) fn advance_hosted(&mut self, term: &mut AlacrittyTerm, bytes: &[u8]) -> bool {
+        self.advance(term, bytes);
+        self.0.sync_bytes_count() < bytes.len()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn sync_deadline(&self) -> Option<Instant> {
+        self.0.sync_timeout().sync_timeout()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn stop_sync(&mut self, term: &mut AlacrittyTerm) {
+        self.0.stop_sync(term);
     }
 }
 
@@ -379,6 +463,16 @@ impl From<AlacTermEvent> for TerminalBackendEvent {
 
 impl EventListener for ZedListener {
     fn send_event(&self, event: AlacTermEvent) {
+        #[cfg(unix)]
+        if let Some(replay) = &self.replay {
+            let mut replay = replay.lock();
+            if replay.active {
+                if matches!(event, AlacTermEvent::Title(_) | AlacTermEvent::ResetTitle) {
+                    replay.title = Some(event.into());
+                }
+                return;
+            }
+        }
         self.sender
             .unbounded_send(PtyEvent::Event(event.into(), self.generation))
             .ok();
@@ -1250,6 +1344,8 @@ mod tests {
             ZedListener {
                 sender: events_tx,
                 generation: 0,
+                #[cfg(unix)]
+                replay: None,
             },
         );
         for character in "└─zms-demo.target".chars() {

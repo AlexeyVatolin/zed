@@ -2060,10 +2060,17 @@ impl Pane {
 
                 // Remove the item from the pane.
                 if should_close {
-                    pane.update_in(cx, |pane, window, cx| {
-                        pane.remove_item(item_to_close.item_id(), false, true, window, cx);
-                    })
-                    .ok();
+                    let close = pane.update(cx, |pane, cx| {
+                        pane.index_for_item_id(item_to_close.item_id())
+                            .map(|_| item_to_close.will_close(cx))
+                    });
+                    if let Ok(Some(close)) = close {
+                        close.await?;
+                        pane.update_in(cx, |pane, window, cx| {
+                            pane.remove_item(item_to_close.item_id(), false, true, window, cx);
+                        })
+                        .ok();
+                    }
                 }
             }
 

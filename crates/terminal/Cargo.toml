@@ -46,6 +46,10 @@ urlencoding.workspace = true
 vte.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+terminal_host.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

@@ -1,6 +1,8 @@
 mod mappings;
 
 mod alacritty;
+#[cfg(unix)]
+mod pty_host;
 mod pty_info;
 pub mod terminal_settings;
 
@@ -30,7 +32,9 @@ use settings::Settings;
 use task::{HideStrategy, Shell, ShellKind, SpawnInTerminal};
 use terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape, TerminalSettings};
 use theme::{ActiveTheme, Theme};
+use util::terminal_agent::TerminalAgentSession;
 use util::{ResultExt as _, paths::PathStyle, truncate_and_trailoff};
+use uuid::Uuid;
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -666,6 +670,7 @@ pub enum Event {
     CloseTerminal,
     Bell,
     Wakeup,
+    AgentSessionUpdated,
     BlinkChanged(bool),
     SelectionsChanged,
     NewNavigationTarget(Option<MaybeNavigationTarget>),
@@ -753,6 +758,12 @@ impl fmt::Debug for TerminalBackendEvent {
 
 enum PtyEvent {
     Event(TerminalBackendEvent, u64),
+    #[cfg(unix)]
+    HostedAgentSession(Option<TerminalAgentSession>),
+    #[cfg(unix)]
+    HostedChildExit(Option<ExitStatus>),
+    #[cfg(unix)]
+    HostedDisconnected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -973,6 +984,34 @@ pub struct TerminalBuilder {
     events_rx: UnboundedReceiver<PtyEvent>,
 }
 
+#[derive(Clone)]
+pub struct PersistentTerminal {
+    pub id: Uuid,
+    pub agent_state_path: Option<PathBuf>,
+}
+
+struct PersistentTerminalState {
+    id: Uuid,
+    reattached: bool,
+    agent_session: Option<Option<TerminalAgentSession>>,
+}
+
+pub fn persistent_terminal_available() -> bool {
+    #[cfg(target_os = "macos")]
+    return terminal_host::available();
+
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+pub fn terminate_detached_persistent_session(id: Uuid) -> Result<()> {
+    #[cfg(unix)]
+    terminal_host::HostConnection::terminate(id)?;
+    #[cfg(not(unix))]
+    let _ = id;
+    Ok(())
+}
+
 impl TerminalBuilder {
     pub fn new_display_only(
         cursor_shape: SettingsCursorShape,
@@ -1021,6 +1060,7 @@ impl TerminalBuilder {
         let terminal = Terminal {
             task: None,
             terminal_type: TerminalType::DisplayOnly,
+            persistence: None,
             subprocess: None,
             completion_tx: None,
             term,
@@ -1089,6 +1129,41 @@ impl TerminalBuilder {
         working_directory: Option<PathBuf>,
         mode: TerminalMode,
         shell: Shell,
+        env: HashMap<String, String>,
+        cursor_shape: SettingsCursorShape,
+        alternate_scroll: AlternateScroll,
+        max_scroll_history_lines: Option<usize>,
+        path_hyperlink_regexes: Vec<String>,
+        path_hyperlink_timeout: Duration,
+        is_remote_terminal: bool,
+        window_id: u64,
+        cx: &App,
+        activation_script: Vec<String>,
+        path_style: PathStyle,
+    ) -> Task<Result<TerminalBuilder>> {
+        Self::new_with_persistence(
+            working_directory,
+            mode,
+            shell,
+            env,
+            cursor_shape,
+            alternate_scroll,
+            max_scroll_history_lines,
+            path_hyperlink_regexes,
+            path_hyperlink_timeout,
+            is_remote_terminal,
+            window_id,
+            cx,
+            activation_script,
+            path_style,
+            None,
+        )
+    }
+
+    pub fn new_with_persistence(
+        working_directory: Option<PathBuf>,
+        mode: TerminalMode,
+        shell: Shell,
         mut env: HashMap<String, String>,
         cursor_shape: SettingsCursorShape,
         alternate_scroll: AlternateScroll,
@@ -1100,6 +1175,7 @@ impl TerminalBuilder {
         cx: &App,
         activation_script: Vec<String>,
         path_style: PathStyle,
+        persistence: Option<PersistentTerminal>,
     ) -> Task<Result<TerminalBuilder>> {
         let version = release_channel::AppVersion::global(cx);
         let background_executor = cx.background_executor().clone();
@@ -1114,6 +1190,13 @@ impl TerminalBuilder {
             Ok(signal_mask) => Some(signal_mask),
             Err(error) => return Task::ready(Err(error)),
         };
+        #[cfg(not(unix))]
+        let _ = persistence;
+        #[cfg(unix)]
+        let hosted_colors = (persistence.is_some()
+            && cx.try_global::<theme::GlobalTheme>().is_some())
+        .then(|| pty_host::colors(cx.theme()))
+        .unwrap_or_default();
         let fut = async move {
             let (task, completion_tx) = match mode.0 {
                 TerminalModeKind::Interactive => (None, None),
@@ -1216,101 +1299,204 @@ impl TerminalBuilder {
             //Spawn a task so the Alacritty EventLoop (or the subprocess reader) can communicate with us
             //TODO: Remove with a bounded sender which can be dispatched on &self
             let (events_tx, events_rx) = unbounded();
-            //Set up the terminal...
-            let term = new_term(
-                &config,
-                TerminalBounds::default(),
-                events_tx.clone(),
-                alternate_scroll,
-                0,
-            );
 
-            // When `no_pty` is set (headless hosts), run the task as a plain
-            // subprocess and pump its piped output into the same emulator the
-            // PTY path would feed.
-            let (terminal_type, subprocess) = if no_pty {
+            #[cfg(unix)]
+            let hosted = if let Some(persistence) = persistence
+                && task.is_none()
+                && !is_remote_terminal
+                && !no_pty
+            {
                 let (program, args) = match &shell_params {
                     Some(params) => (
                         params.program.clone(),
                         params.args.clone().unwrap_or_default(),
                     ),
-                    None => (util::shell::get_system_shell(), Vec::new()),
+                    None => pty_host::system_shell(),
                 };
-                let subprocess = match spawn_task_subprocess(
-                    program,
-                    args,
-                    env.clone(),
-                    working_directory.clone(),
+                let mut hosted_env = env.clone();
+                for key in ["ALACRITTY_WINDOW_ID", "WINDOWID"] {
+                    hosted_env
+                        .entry(key.to_owned())
+                        .or_insert_with(|| window_id.to_string());
+                }
+                let integrate_agent = persistence.agent_state_path.is_some();
+                let options = terminal_host::LaunchOptions {
+                    program: program.into(),
+                    args: args.into_iter().map(Into::into).collect(),
+                    cwd: working_directory.clone(),
+                    env: hosted_env
+                        .into_iter()
+                        .map(|(key, value)| (key.into(), value.into()))
+                        .collect(),
+                    size: pty_host::window_size(TerminalBounds::default()),
+                    agent_integration: integrate_agent.then(std::env::current_exe).transpose()?,
+                    agent_shell: integrate_agent.then(|| shell.program().into()),
+                    agent_state_path: persistence.agent_state_path,
+                    colors: hosted_colors.clone(),
+                    scrolling_history,
+                    alternate_scroll: alternate_scroll != AlternateScroll::Off,
+                };
+                let (connection, reattached) =
+                    match terminal_host::HostConnection::connect(persistence.id)? {
+                        Some(connection) => (connection, true),
+                        None => (
+                            terminal_host::HostConnection::spawn(persistence.id, options)?,
+                            false,
+                        ),
+                    };
+                let replay = Arc::new(parking_lot::Mutex::new(alacritty::ReplayEvents {
+                    active: reattached,
+                    title: None,
+                }));
+                let foreground_pid =
+                    Arc::new(std::sync::atomic::AtomicU32::new(connection.child_pid));
+                let process =
+                    ProcessIdGetter::for_hosted_pty(connection.child_pid, foreground_pid.clone());
+                let initial_bounds = pty_host::terminal_bounds(connection.initial_size);
+                let term = alacritty::new_hosted_term(
+                    &config,
+                    initial_bounds,
+                    events_tx.clone(),
+                    alternate_scroll,
+                    replay.clone(),
+                );
+                let sender = pty_host::HostedPtySender::new(
+                    connection,
+                    foreground_pid,
                     term.clone(),
-                    events_tx,
-                    &background_executor,
-                ) {
-                    Ok(subprocess) => subprocess,
-                    Err(error) => {
-                        bail!(TerminalError {
-                            directory: working_directory,
-                            program: shell_params.as_ref().map(|params| params.program.clone()),
-                            args: shell_params.as_ref().and_then(|params| params.args.clone()),
-                            title_override: terminal_title_override,
-                            source: std::io::Error::other(format!("{error:#}")),
-                        });
-                    }
-                };
-                (TerminalType::DisplayOnly, Some(subprocess))
+                    replay,
+                    events_tx.clone(),
+                )?;
+                if reattached {
+                    sender.set_colors(hosted_colors);
+                }
+                Some((
+                    TerminalType::Pty {
+                        resources: PtyResources::Active(PtySender::Hosted(sender)),
+                        info: Arc::new(PtyProcessInfo::new(process)),
+                    },
+                    term,
+                    PersistentTerminalState {
+                        id: persistence.id,
+                        reattached,
+                        agent_session: None,
+                    },
+                ))
             } else {
-                let alacritty_shell = shell_params.as_ref().map(|params| {
-                    (
-                        params.program.clone(),
-                        params.args.clone().unwrap_or_default(),
+                None
+            };
+            #[cfg(not(unix))]
+            let hosted: Option<(
+                TerminalType,
+                Arc<AlacrittyTermLock>,
+                PersistentTerminalState,
+            )> = None;
+
+            let term = hosted
+                .as_ref()
+                .map(|(_, term, _)| term.clone())
+                .unwrap_or_else(|| {
+                    new_term(
+                        &config,
+                        TerminalBounds::default(),
+                        events_tx.clone(),
+                        alternate_scroll,
+                        0,
                     )
                 });
-                let pty_options = pty_options(
-                    alacritty_shell,
-                    working_directory.clone(),
-                    env.clone(),
-                    // We pass in the foreground thread's signal mask to the child process via pty_options,
-                    // so terminal construction can run on a background thread without breaking Ctrl-C and other signals
-                    // otherwise the terminal would inherit the background executor's signal mask which blocks
-                    // some terminal signals
-                    #[cfg(not(windows))]
-                    child_signal_mask,
-                    #[cfg(windows)]
-                    shell_kind.tty_escape_args(),
-                );
 
-                //Setup the pty...
-                let pty = match open_pty(&pty_options, TerminalBounds::default(), window_id) {
-                    Ok(pty) => pty,
-                    Err(error) => {
-                        bail!(TerminalError {
-                            directory: working_directory,
-                            program: shell_params.as_ref().map(|params| params.program.clone()),
-                            args: shell_params.as_ref().and_then(|params| params.args.clone()),
-                            title_override: terminal_title_override,
-                            source: error,
-                        });
-                    }
+            // When `no_pty` is set (headless hosts), run the task as a plain
+            // subprocess and pump its piped output into the same emulator the
+            // PTY path would feed.
+            let (terminal_type, subprocess, persistence) =
+                if let Some((terminal_type, _, persistence)) = hosted {
+                    (terminal_type, None, Some(persistence))
+                } else if no_pty {
+                    let (program, args) = match &shell_params {
+                        Some(params) => (
+                            params.program.clone(),
+                            params.args.clone().unwrap_or_default(),
+                        ),
+                        None => (util::shell::get_system_shell(), Vec::new()),
+                    };
+                    let subprocess = match spawn_task_subprocess(
+                        program,
+                        args,
+                        env.clone(),
+                        working_directory.clone(),
+                        term.clone(),
+                        events_tx,
+                        &background_executor,
+                    ) {
+                        Ok(subprocess) => subprocess,
+                        Err(error) => {
+                            bail!(TerminalError {
+                                directory: working_directory,
+                                program: shell_params.as_ref().map(|params| params.program.clone()),
+                                args: shell_params.as_ref().and_then(|params| params.args.clone()),
+                                title_override: terminal_title_override,
+                                source: std::io::Error::other(format!("{error:#}")),
+                            });
+                        }
+                    };
+                    (TerminalType::DisplayOnly, Some(subprocess), None)
+                } else {
+                    let alacritty_shell = shell_params.as_ref().map(|params| {
+                        (
+                            params.program.clone(),
+                            params.args.clone().unwrap_or_default(),
+                        )
+                    });
+                    let pty_options = pty_options(
+                        alacritty_shell,
+                        working_directory.clone(),
+                        env.clone(),
+                        // We pass in the foreground thread's signal mask to the child process via pty_options,
+                        // so terminal construction can run on a background thread without breaking Ctrl-C and other signals
+                        // otherwise the terminal would inherit the background executor's signal mask which blocks
+                        // some terminal signals
+                        #[cfg(not(windows))]
+                        child_signal_mask,
+                        #[cfg(windows)]
+                        shell_kind.tty_escape_args(),
+                    );
+
+                    //Setup the pty...
+                    let pty = match open_pty(&pty_options, TerminalBounds::default(), window_id) {
+                        Ok(pty) => pty,
+                        Err(error) => {
+                            bail!(TerminalError {
+                                directory: working_directory,
+                                program: shell_params.as_ref().map(|params| params.program.clone()),
+                                args: shell_params.as_ref().and_then(|params| params.args.clone()),
+                                title_override: terminal_title_override,
+                                source: error,
+                            });
+                        }
+                    };
+
+                    let pty_info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
+
+                    //And connect them together
+                    let pty_tx =
+                        spawn_event_loop(term.clone(), events_tx, pty, pty_options.drain_on_exit)?;
+
+                    (
+                        TerminalType::Pty {
+                            resources: PtyResources::Active(pty_tx),
+                            info: Arc::new(pty_info),
+                        },
+                        None,
+                        None,
+                    )
                 };
 
-                let pty_info = PtyProcessInfo::new(ProcessIdGetter::from(&pty));
-
-                //And connect them together
-                let pty_tx =
-                    spawn_event_loop(term.clone(), events_tx, pty, pty_options.drain_on_exit)?;
-
-                (
-                    TerminalType::Pty {
-                        resources: PtyResources::Active(pty_tx),
-                        info: Arc::new(pty_info),
-                    },
-                    None,
-                )
-            };
-
             let no_task = task.is_none();
+            let reattached = persistence.as_ref().is_some_and(|state| state.reattached);
             let terminal = Terminal {
                 task,
                 terminal_type,
+                persistence,
                 subprocess,
                 completion_tx,
                 term,
@@ -1353,7 +1539,7 @@ impl TerminalBuilder {
                     window_id,
                 },
                 child_exited: None,
-                keyboard_input_sent: false,
+                keyboard_input_sent: reattached,
                 init_command_startup_marker: None,
                 init_command_startup_tx: None,
                 event_loop_task: Task::ready(Ok(())),
@@ -1381,7 +1567,7 @@ impl TerminalBuilder {
                 pty_write_log: Default::default(),
             };
 
-            if !activation_script.is_empty() && no_task {
+            if !activation_script.is_empty() && no_task && !reattached {
                 for activation_script in activation_script {
                     terminal.write_to_pty(activation_script.into_bytes());
                     // Simulate enter key press
@@ -1410,7 +1596,20 @@ impl TerminalBuilder {
         cx.background_spawn(fut)
     }
 
-    pub fn subscribe(mut self, cx: &Context<Terminal>) -> Terminal {
+    pub fn subscribe(mut self, cx: &mut Context<Terminal>) -> Terminal {
+        #[cfg(unix)]
+        if self.terminal.persistence.is_some() {
+            let theme_subscription = cx.observe_global::<theme::GlobalTheme>(|terminal, cx| {
+                if let TerminalType::Pty {
+                    resources: PtyResources::Active(PtySender::Hosted(host)),
+                    ..
+                } = &terminal.terminal_type
+                {
+                    host.set_colors(pty_host::colors(cx.theme()));
+                }
+            });
+            cx.on_release(move |_, _| drop(theme_subscription)).detach();
+        }
         //Event loop
         self.terminal.event_loop_task = cx.spawn(async move |terminal, cx| {
             while let Some(event) = self.events_rx.next().await {
@@ -1514,6 +1713,7 @@ enum TerminalType {
 
 pub struct Terminal {
     terminal_type: TerminalType,
+    persistence: Option<PersistentTerminalState>,
     /// Set for non-PTY terminals (see [`HeadlessTerminal`]); owns the spawned
     /// subprocess and the task pumping its output into the grid.
     subprocess: Option<SubprocessHandle>,
@@ -1637,6 +1837,26 @@ impl Terminal {
                     self.process_event(event, cx);
                 }
             }
+            #[cfg(unix)]
+            PtyEvent::HostedAgentSession(session) => {
+                if let Some(persistence) = &mut self.persistence
+                    && persistence.agent_session.as_ref() != Some(&session)
+                {
+                    persistence.agent_session = Some(session);
+                    cx.emit(Event::AgentSessionUpdated);
+                }
+            }
+            #[cfg(unix)]
+            PtyEvent::HostedChildExit(status) => {
+                self.release_pty_resources();
+                self.register_task_finished(status, cx);
+            }
+            #[cfg(unix)]
+            PtyEvent::HostedDisconnected => {
+                self.release_pty_resources();
+                self.complete_init_command_startup_handshake();
+                cx.emit(Event::Wakeup);
+            }
         }
     }
 
@@ -1675,9 +1895,15 @@ impl Terminal {
                     .into_bytes(),
                 )
             }
-            TerminalBackendEvent::PtyWrite(out) => self.write_to_pty(out.into_bytes()),
+            TerminalBackendEvent::PtyWrite(out) => {
+                if self.persistence.is_none() {
+                    self.write_to_pty(out.into_bytes());
+                }
+            }
             TerminalBackendEvent::TextAreaSizeRequest(format) => {
-                self.write_to_pty(format(self.last_content.terminal_bounds).into_bytes())
+                if self.persistence.is_none() {
+                    self.write_to_pty(format(self.last_content.terminal_bounds).into_bytes());
+                }
             }
             TerminalBackendEvent::CursorBlinkingChange => {
                 let blinking = cursor_blinking(&self.term.lock());
@@ -1699,6 +1925,9 @@ impl Terminal {
                 }
             }
             TerminalBackendEvent::ColorRequest(index, format) => {
+                if self.persistence.is_some() {
+                    return;
+                }
                 // It's important that the color request is processed here to retain relative order
                 // with other PTY writes. Otherwise applications might witness out-of-order
                 // responses to requests. For example: An application sending `OSC 11 ; ? ST`
@@ -1745,9 +1974,14 @@ impl Terminal {
                 } = &self.terminal_type
                 {
                     pty_tx.resize(new_bounds);
+                    // The host orders resize with PTY output, including across replay.
+                    if self.persistence.is_none() {
+                        resize(term, new_bounds);
+                    }
+                } else {
+                    resize(term, new_bounds);
                 }
 
-                resize(term, new_bounds);
                 if columns_changed {
                     self.reset_cwd_history();
                 }
@@ -1760,7 +1994,9 @@ impl Terminal {
             }
             InternalEvent::Clear => {
                 trace!("Clearing");
-                clear_saved_screen(term);
+                if !self.clear_hosted_pty() {
+                    clear_saved_screen(term);
+                }
                 self.reset_cwd_history();
                 cx.emit(Event::Wakeup);
             }
@@ -2301,7 +2537,9 @@ impl Terminal {
 
     fn clear_for_init_command(&mut self, cx: &mut Context<Self>) {
         let mut term = self.term.lock_unfair();
-        clear_saved_screen(&mut term);
+        if !self.clear_hosted_pty() {
+            clear_saved_screen(&mut term);
+        }
         self.last_content = make_content(&term, &self.last_content);
         drop(term);
         self.reset_cwd_history();
@@ -3172,6 +3410,9 @@ impl Terminal {
         self.output_processor = None;
 
         pty_tx.shutdown();
+        if self.persistence.is_some() {
+            return;
+        }
         info.terminate_child_process();
 
         let timer = self.background_executor.timer(Duration::from_millis(100));
@@ -3181,6 +3422,37 @@ impl Terminal {
                 info.kill_child_process();
             })
             .detach();
+    }
+
+    pub fn persistent_session_id(&self) -> Option<Uuid> {
+        self.persistence.as_ref().map(|state| state.id)
+    }
+
+    pub fn is_reattached(&self) -> bool {
+        self.persistence
+            .as_ref()
+            .is_some_and(|state| state.reattached)
+    }
+
+    /// A received `None` clears the active agent. With no host report yet, the
+    /// outer option is also `None` and any saved agent metadata can still be used.
+    pub fn hosted_agent_session(&self) -> Option<Option<&TerminalAgentSession>> {
+        self.persistence
+            .as_ref()?
+            .agent_session
+            .as_ref()
+            .map(Option::as_ref)
+    }
+
+    fn clear_hosted_pty(&self) -> bool {
+        if let TerminalType::Pty {
+            resources: PtyResources::Active(sender),
+            ..
+        } = &self.terminal_type
+        {
+            return sender.clear_hosted();
+        }
+        false
     }
 
     pub fn pid(&self) -> Option<sysinfo::Pid> {
@@ -3293,7 +3565,7 @@ impl Terminal {
 
     pub fn clone_builder(&self, cx: &App, cwd: Option<PathBuf>) -> Task<Result<TerminalBuilder>> {
         let working_directory = self.working_directory().or_else(|| cwd);
-        TerminalBuilder::new(
+        TerminalBuilder::new_with_persistence(
             working_directory,
             TerminalMode::interactive(),
             self.template.shell.clone(),
@@ -3308,6 +3580,10 @@ impl Terminal {
             cx,
             self.activation_script.clone(),
             self.path_style,
+            self.persistence.as_ref().map(|_| PersistentTerminal {
+                id: Uuid::new_v4(),
+                agent_state_path: None,
+            }),
         )
     }
 }

@@ -7,6 +7,7 @@ pub enum TerminalAgent {
     Claude,
     Codex,
     Herdr,
+    Pi,
 }
 
 impl TerminalAgent {
@@ -15,7 +16,17 @@ impl TerminalAgent {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Herdr => "herdr",
+            Self::Pi => "pi",
         }
+    }
+
+    #[cfg(unix)]
+    fn accepts_session_ref(self, session_ref: &str) -> bool {
+        self != Self::Herdr
+            && (uuid::Uuid::parse_str(session_ref).is_ok()
+                || (self == Self::Pi
+                    && std::path::Path::new(session_ref).is_absolute()
+                    && !session_ref.chars().any(char::is_control)))
     }
 }
 
@@ -35,7 +46,7 @@ impl TerminalAgentSession {
                 match self.agent {
                     TerminalAgent::Claude => "--resume",
                     TerminalAgent::Codex => "resume",
-                    TerminalAgent::Herdr => "--session",
+                    TerminalAgent::Herdr | TerminalAgent::Pi => "--session",
                 },
                 match shlex::try_quote(session_id) {
                     Ok(session_id) => session_id,
@@ -113,13 +124,10 @@ mod unix {
                     true
                 }
                 Event::Session { launch, session_id } if self.launch.as_ref() == Some(&launch) => {
-                    if uuid::Uuid::parse_str(&session_id).is_err() {
-                        return false;
-                    }
                     let Some(session) = &mut self.session else {
                         return false;
                     };
-                    if session.agent == TerminalAgent::Herdr
+                    if !session.agent.accepts_session_ref(&session_id)
                         || session.session_id.as_ref() == Some(&session_id)
                     {
                         return false;
@@ -157,6 +165,7 @@ mod unix {
                 TerminalAgent::Claude,
                 TerminalAgent::Codex,
                 TerminalAgent::Herdr,
+                TerminalAgent::Pi,
             ] {
                 let program = agent.program();
                 script.push_str(&format!(r#"
@@ -174,6 +183,10 @@ fi
             }
             fs::write(directory.path().join("integration.sh"), script)?;
             fs::write(directory.path().join("integration.fish"), fish_script)?;
+            fs::write(
+                directory.path().join("pi-session.ts"),
+                include_str!("terminal_agent/pi-session.ts"),
+            )?;
             Ok(Self {
                 directory,
                 listener: smol::Async::new(listener)?,
@@ -182,6 +195,14 @@ fi
         }
 
         pub fn environment(&self, shell: &str) -> Result<HashMap<String, String>> {
+            self.environment_with_helper(shell, &std::env::current_exe()?)
+        }
+
+        pub fn environment_with_helper(
+            &self,
+            shell: &str,
+            helper: &Path,
+        ) -> Result<HashMap<String, String>> {
             Ok(HashMap::from([
                 ("ZED_TERMINAL_AGENT_SHELL".into(), shell.into()),
                 (
@@ -192,10 +213,7 @@ fi
                         .to_string_lossy()
                         .into_owned(),
                 ),
-                (
-                    HELPER.into(),
-                    std::env::current_exe()?.to_string_lossy().into_owned(),
-                ),
+                (HELPER.into(), helper.to_string_lossy().into_owned()),
                 (
                     "ZED_TERMINAL_AGENT_SCRIPT".into(),
                     self.directory.path().to_string_lossy().into_owned(),
@@ -282,6 +300,7 @@ fi
             Some("claude") => TerminalAgent::Claude,
             Some("codex") => TerminalAgent::Codex,
             Some("herdr") => TerminalAgent::Herdr,
+            Some("pi") => TerminalAgent::Pi,
             _ => bail!("unsupported terminal agent"),
         };
         if arguments.first().is_some_and(|argument| argument == "--") {
@@ -303,6 +322,23 @@ fi
                 Err(error)
             })
             .with_context(|| format!("{} is not installed", agent.program()))?;
+        if agent == TerminalAgent::Pi
+            && matches!(
+                arguments.first().and_then(|argument| argument.to_str()),
+                Some(
+                    "install"
+                        | "remove"
+                        | "uninstall"
+                        | "update"
+                        | "list"
+                        | "config"
+                        | "auth"
+                        | "mcp"
+                )
+            )
+        {
+            return Err(Command::new(executable).args(arguments).exec().into());
+        }
         let herdr_session = if agent == TerminalAgent::Herdr {
             let inherited = std::env::var("HERDR_SESSION").ok();
             let socket_override = std::env::var_os("HERDR_SOCKET_PATH").is_some();
@@ -329,6 +365,19 @@ fi
             eprintln!("Zed session tracking: {error:#}");
         }
         let mut command = Command::new(executable);
+        if agent == TerminalAgent::Pi
+            && !arguments.iter().any(|argument| {
+                matches!(
+                    argument.to_str(),
+                    Some("--no-extensions" | "-ne" | "--no-session")
+                )
+            })
+            && let Some(integration_directory) = std::env::var_os("ZED_TERMINAL_AGENT_SCRIPT")
+        {
+            command
+                .arg("--extension")
+                .arg(PathBuf::from(integration_directory).join("pi-session.ts"));
+        }
         command
             .args(arguments)
             .env_remove("CODEX_THREAD_ID")
@@ -419,18 +468,20 @@ fi
         agent: TerminalAgent,
         arguments: &[std::ffi::OsString],
     ) -> Option<String> {
-        let flag = if agent == TerminalAgent::Claude {
-            "--resume"
-        } else {
-            "resume"
+        let flag = match agent {
+            TerminalAgent::Claude => "--resume",
+            TerminalAgent::Codex => "resume",
+            TerminalAgent::Pi => "--session",
+            TerminalAgent::Herdr => return None,
         };
         arguments.windows(2).find_map(|pair| {
             if pair[0] != flag {
                 return None;
             }
             let session_id = pair[1].to_str()?;
-            uuid::Uuid::parse_str(session_id).ok()?;
-            Some(session_id.to_owned())
+            agent
+                .accepts_session_ref(session_id)
+                .then(|| session_id.to_owned())
         })
     }
 
@@ -520,9 +571,6 @@ fi
     }
 
     fn install_hook(agent: TerminalAgent) -> Result<()> {
-        if agent == TerminalAgent::Herdr {
-            return Ok(());
-        }
         let home = dirs::home_dir().context("no home directory")?;
         let directory = match agent {
             TerminalAgent::Claude => std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -531,7 +579,7 @@ fi
             TerminalAgent::Codex => std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
-            TerminalAgent::Herdr => return Ok(()),
+            TerminalAgent::Herdr | TerminalAgent::Pi => return Ok(()),
         };
         install_hook_in(&directory, agent)
     }
@@ -687,7 +735,11 @@ fi
         }
         #[test]
         fn session_events_are_scoped_to_the_launch_and_agent() {
-            for agent in [TerminalAgent::Codex, TerminalAgent::Herdr] {
+            for agent in [
+                TerminalAgent::Codex,
+                TerminalAgent::Herdr,
+                TerminalAgent::Pi,
+            ] {
                 let mut state = SessionState::default();
                 let mut session = TerminalAgentSession {
                     agent,
@@ -811,6 +863,7 @@ mod tests {
             (TerminalAgent::Claude, "--resume"),
             (TerminalAgent::Codex, "resume"),
             (TerminalAgent::Herdr, "--session"),
+            (TerminalAgent::Pi, "--session"),
         ] {
             let mut session = TerminalAgentSession {
                 agent,
@@ -824,5 +877,18 @@ mod tests {
             session.session_id = None;
             assert_eq!(session.resume_command(), agent.program());
         }
+    }
+
+    #[test]
+    fn pi_resume_quotes_the_session_path() {
+        let session = TerminalAgentSession {
+            agent: TerminalAgent::Pi,
+            session_id: Some("/tmp/session with spaces.jsonl".into()),
+            working_directory: "/tmp".into(),
+        };
+        assert_eq!(
+            session.resume_command(),
+            "pi --session '/tmp/session with spaces.jsonl'"
+        );
     }
 }

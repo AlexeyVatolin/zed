@@ -449,12 +449,18 @@ impl Domain for TerminalDb {
         sql! (
             ALTER TABLE terminals ADD COLUMN custom_title TEXT;
         ),
+        sql!(ALTER TABLE terminals ADD COLUMN pty_session_id TEXT;),
     ];
 }
 
 db::static_connection!(TerminalDb, [WorkspaceDb]);
 
 impl TerminalDb {
+    query! {
+        pub fn get_pty_session_id(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<String>> {
+            SELECT pty_session_id FROM terminals WHERE item_id = ? AND workspace_id = ?
+        }
+    }
     query! {
        pub async fn update_workspace_id(
             new_id: WorkspaceId,
@@ -467,33 +473,33 @@ impl TerminalDb {
         }
     }
 
-    pub async fn save_working_directory(
+    pub async fn save_terminal_state(
         &self,
         item_id: ItemId,
         workspace_id: WorkspaceId,
-        working_directory: PathBuf,
+        working_directory: Option<PathBuf>,
+        custom_title: Option<String>,
+        pty_session_id: Option<String>,
     ) -> Result<()> {
-        log::debug!(
-            "Saving working directory {working_directory:?} for item {item_id} in workspace {workspace_id:?}"
-        );
-        let query =
-            "INSERT INTO terminals(item_id, workspace_id, working_directory, working_directory_path)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT DO UPDATE SET
-                item_id = ?1,
-                workspace_id = ?2,
-                working_directory = ?3,
-                working_directory_path = ?4"
-        ;
-        self.write(move |conn| {
-            let mut statement = Statement::prepare(conn, query)?;
+        let display_path = working_directory
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        self.write(move |connection| {
+            let query = "INSERT INTO terminals
+                (item_id, workspace_id, working_directory, working_directory_path, custom_title, pty_session_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT (workspace_id, item_id) DO UPDATE SET
+                    working_directory = COALESCE(excluded.working_directory, terminals.working_directory),
+                    working_directory_path = COALESCE(excluded.working_directory_path, terminals.working_directory_path),
+                    custom_title = excluded.custom_title,
+                    pty_session_id = excluded.pty_session_id";
+            let mut statement = Statement::prepare(connection, query)?;
             let mut next_index = statement.bind(&item_id, 1)?;
             next_index = statement.bind(&workspace_id, next_index)?;
             next_index = statement.bind(&working_directory, next_index)?;
-            statement.bind(
-                &working_directory.to_string_lossy().into_owned(),
-                next_index,
-            )?;
+            next_index = statement.bind(&display_path, next_index)?;
+            next_index = statement.bind(&custom_title, next_index)?;
+            statement.bind(&pty_session_id, next_index)?;
             statement.exec()
         })
         .await
@@ -505,32 +511,6 @@ impl TerminalDb {
             FROM terminals
             WHERE item_id = ? AND workspace_id = ?
         }
-    }
-
-    pub async fn save_custom_title(
-        &self,
-        item_id: ItemId,
-        workspace_id: WorkspaceId,
-        custom_title: Option<String>,
-    ) -> Result<()> {
-        log::debug!(
-            "Saving custom title {:?} for item {} in workspace {:?}",
-            custom_title,
-            item_id,
-            workspace_id
-        );
-        self.write(move |conn| {
-            let query = "INSERT INTO terminals (item_id, workspace_id, custom_title)
-                VALUES (?1, ?2, ?3)
-                ON CONFLICT (workspace_id, item_id) DO UPDATE SET
-                    custom_title = excluded.custom_title";
-            let mut statement = Statement::prepare(conn, query)?;
-            let mut next_index = statement.bind(&item_id, 1)?;
-            next_index = statement.bind(&workspace_id, next_index)?;
-            statement.bind(&custom_title, next_index)?;
-            statement.exec()
-        })
-        .await
     }
 
     query! {

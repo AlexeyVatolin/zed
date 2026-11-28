@@ -18,7 +18,8 @@ use util::ResultExt as _;
 use workspace::PathList;
 
 use crate::{
-    TerminalId, herdr_terminal_thread::HerdrTerminalSession,
+    TerminalId,
+    herdr_terminal_thread::HerdrTerminalSession,
     thread_metadata_store::{WorktreePaths, worktree_paths_from_columns},
 };
 
@@ -58,9 +59,37 @@ pub struct TerminalThreadMetadata {
     pub working_directory: Option<PathBuf>,
     pub herdr_session: Option<HerdrTerminalSession>,
     pub agent_session: Option<util::terminal_agent::TerminalAgentSession>,
+    pub pty_session_id: Option<uuid::Uuid>,
 }
 
 impl TerminalThreadMetadata {
+    pub fn agent_session_checkpoint(
+        &self,
+    ) -> anyhow::Result<Option<Option<util::terminal_agent::TerminalAgentSession>>> {
+        let Some(id) = self.pty_session_id else {
+            return Ok(None);
+        };
+        let checkpoint = project::Project::terminal_agent_state_path(id);
+        match std::fs::read(checkpoint) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn terminate_persistent_session(&self) -> anyhow::Result<()> {
+        if let Some(id) = self.pty_session_id {
+            terminal::terminate_detached_persistent_session(id)?;
+            let checkpoint = project::Project::terminal_agent_state_path(id);
+            if let Err(error) = std::fs::remove_file(checkpoint)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn folder_paths(&self) -> &PathList {
         self.worktree_paths.folder_path_list()
     }
@@ -527,6 +556,7 @@ impl Domain for TerminalThreadMetadataDb {
         ),
         sql!(ALTER TABLE sidebar_terminal_threads ADD COLUMN agent_session TEXT;),
         sql!(ALTER TABLE sidebar_terminal_threads ADD COLUMN delta_clones TEXT;),
+        sql!(ALTER TABLE sidebar_terminal_threads ADD COLUMN pty_session_id TEXT;),
     ];
 }
 
@@ -537,7 +567,7 @@ impl TerminalThreadMetadataDb {
         self.select::<TerminalThreadMetadata>(
             "SELECT terminal_id, title, custom_title, created_at, \
             working_directory, folder_paths, folder_paths_order, main_worktree_paths, \
-            main_worktree_paths_order, remote_connection, herdr_session, agent_session, delta_clones \
+            main_worktree_paths_order, remote_connection, herdr_session, agent_session, delta_clones, pty_session_id \
             FROM sidebar_terminal_threads \
             ORDER BY created_at DESC",
         )?()
@@ -585,10 +615,11 @@ impl TerminalThreadMetadataDb {
             .transpose()?;
 
         let delta_clones = row.worktree_paths.serialized_delta_clones();
+        let pty_session_id = row.pty_session_id.map(|id| id.to_string());
 
         self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, herdr_session, agent_session, delta_clones) \
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+            let sql = "INSERT INTO sidebar_terminal_threads(terminal_id, title, custom_title, created_at, working_directory, folder_paths, folder_paths_order, main_worktree_paths, main_worktree_paths_order, remote_connection, herdr_session, agent_session, delta_clones, pty_session_id) \
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                        ON CONFLICT(terminal_id) DO UPDATE SET \
                            title = excluded.title, \
                            custom_title = excluded.custom_title, \
@@ -601,7 +632,8 @@ impl TerminalThreadMetadataDb {
                            remote_connection = excluded.remote_connection, \
                            herdr_session = excluded.herdr_session, \
                            agent_session = excluded.agent_session, \
-                           delta_clones = excluded.delta_clones";
+                           delta_clones = excluded.delta_clones, \
+                           pty_session_id = excluded.pty_session_id";
             let mut stmt = Statement::prepare(conn, sql)?;
             let mut i = stmt.bind(&terminal_id, 1)?;
             i = stmt.bind(&title, i)?;
@@ -615,7 +647,8 @@ impl TerminalThreadMetadataDb {
             i = stmt.bind(&remote_connection, i)?;
             i = stmt.bind(&herdr_session, i)?;
             i = stmt.bind(&agent_session, i)?;
-            stmt.bind(&delta_clones, i)?;
+            i = stmt.bind(&delta_clones, i)?;
+            stmt.bind(&pty_session_id, i)?;
             stmt.exec()
         })
         .await
@@ -659,6 +692,11 @@ impl Column for TerminalThreadMetadata {
             .transpose()?;
 
         let (delta_clones, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let (pty_session_id, next): (Option<String>, i32) = Column::column(statement, next)?;
+        let pty_session_id = pty_session_id
+            .as_deref()
+            .map(uuid::Uuid::parse_str)
+            .transpose()?;
 
         let remote_connection = remote_connection_json
             .as_deref()
@@ -692,6 +730,7 @@ impl Column for TerminalThreadMetadata {
                 working_directory: working_directory.map(PathBuf::from),
                 herdr_session,
                 agent_session,
+                pty_session_id,
             },
             next,
         ))
@@ -719,6 +758,7 @@ mod tests {
     fn metadata(title: &str, worktree_paths: WorktreePaths) -> TerminalThreadMetadata {
         let now = Utc::now();
         TerminalThreadMetadata {
+            pty_session_id: None,
             terminal_id: TerminalId::new(),
             title: SharedString::from(title.to_string()),
             custom_title: None,
@@ -777,12 +817,13 @@ mod tests {
                 Some(uuid::Uuid::new_v4().to_string()),
             ),
             (TerminalAgent::Codex, Some(uuid::Uuid::new_v4().to_string())),
+            (TerminalAgent::Pi, Some("/tmp/pi session.jsonl".into())),
             (TerminalAgent::Codex, None),
             (TerminalAgent::Herdr, None),
         ] {
             let folder_paths = PathList::new(&[PathBuf::from("/remote/project")]);
-            let worktree_paths = WorktreePaths::from_folder_paths(&folder_paths)
-                .with_delta_clones([(
+            let worktree_paths =
+                WorktreePaths::from_folder_paths(&folder_paths).with_delta_clones([(
                     PathBuf::from("/remote/project"),
                     project::DeltaClone {
                         path: "/remote/original".into(),
@@ -791,6 +832,7 @@ mod tests {
                     },
                 )]);
             let mut metadata = metadata("Agent", worktree_paths);
+            metadata.pty_session_id = (agent != TerminalAgent::Herdr).then(uuid::Uuid::new_v4);
             metadata.agent_session =
                 (agent != TerminalAgent::Herdr).then(|| TerminalAgentSession {
                     agent,
@@ -834,6 +876,7 @@ mod tests {
             );
             metadata.agent_session = None;
             metadata.herdr_session = None;
+            metadata.pty_session_id = None;
             database.save(metadata.clone()).await.unwrap();
             let restored = read_metadata(metadata.terminal_id);
             assert_eq!(restored, metadata);
