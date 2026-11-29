@@ -2025,6 +2025,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        terminal_agent: None,
     })
     .expect("serialization should succeed");
 
@@ -3313,6 +3314,59 @@ fn setup_sidebar_with_agent_panel(
     let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
     let panel = add_agent_panel(&workspace, cx);
     (sidebar, panel)
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn test_terminal_agent_shortcut_opens_picker_in_threads_sidebar(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(|cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("load the macOS keymap");
+        cx.bind_keys(bindings);
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    cx.update(|window, cx| {
+        let workspace = multi_workspace.read(cx).workspace();
+        let focus_handle = workspace.read(cx).focus_handle(cx);
+        focus_handle.focus(window, cx);
+    });
+    cx.simulate_keystrokes("cmd-n");
+    assert!(!sidebar.read_with(cx, |sidebar, _| {
+        sidebar.terminal_agent_menu_handle.is_deployed()
+    }));
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.focus_handle.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-n");
+    assert!(sidebar.read_with(cx, |sidebar, _| {
+        sidebar.terminal_agent_menu_handle.is_deployed()
+    }));
+
+    simulate_frames(cx);
+    cx.simulate_keystrokes("down enter");
+    let saved_sidebar = sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.terminal_agent, Some(TerminalThreadAgent::Claude));
+        sidebar.serialized_state(cx).expect("serialize sidebar")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.terminal_agent = None;
+        sidebar.restore_serialized_state(&saved_sidebar, window, cx);
+        sidebar.focus_handle.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-n");
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(!sidebar.terminal_agent_menu_handle.is_deployed());
+        assert_eq!(sidebar.terminal_agent, Some(TerminalThreadAgent::Claude));
+    });
 }
 
 #[gpui::test]

@@ -918,7 +918,7 @@ pub mod preview {
 pub mod agents_sidebar {
     use gpui::{Action, actions};
     use schemars::JsonSchema;
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
 
     /// Toggles the thread switcher popup when the sidebar is focused.
     #[derive(PartialEq, Clone, Deserialize, JsonSchema, Default, Action)]
@@ -927,6 +927,24 @@ pub mod agents_sidebar {
     pub struct ToggleThreadSwitcher {
         #[serde(default)]
         pub select_last: bool,
+    }
+
+    /// Opens a terminal thread with the specified CLI agent or the last agent chosen from the sidebar menu.
+    /// Opens the menu if neither is set.
+    #[derive(PartialEq, Clone, Deserialize, JsonSchema, Default, Action)]
+    #[action(namespace = agents_sidebar)]
+    #[serde(deny_unknown_fields)]
+    pub struct NewTerminalThreadWithAgent {
+        #[serde(default)]
+        pub agent: Option<TerminalThreadAgent>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TerminalThreadAgent {
+        Codex,
+        Claude,
+        Pi,
     }
 
     actions!(

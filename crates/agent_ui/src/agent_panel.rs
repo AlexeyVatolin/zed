@@ -29,6 +29,7 @@ use zed_actions::{
         ResetAgentZoom, ResetOnboarding, ResolveConflictedFilesWithAgent,
         ResolveConflictsWithAgent, ReviewBranchDiff, SelectAgent,
     },
+    agents_sidebar::TerminalThreadAgent,
     assistant::{
         FocusAgent, ManageSkills, OpenGlobalAgentsMdRules, OpenProjectAgentsMdRules, Toggle,
         ToggleFocus,
@@ -2158,7 +2159,45 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.new_terminal_with_herdr(workspace, false, source, window, cx);
+        self.new_terminal_with_agent(workspace, None, source, window, cx);
+    }
+
+    pub fn new_terminal_with_agent(
+        &mut self,
+        workspace: Option<&Workspace>,
+        agent: Option<TerminalThreadAgent>,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_terminal(cx) {
+            return;
+        }
+        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
+        let working_directory = self.terminal_working_directory(workspace, cx);
+        let launch_command = agent.map(|agent| {
+            use util::terminal_agent::TerminalAgent;
+            match agent {
+                TerminalThreadAgent::Codex => TerminalAgent::Codex,
+                TerminalThreadAgent::Claude => TerminalAgent::Claude,
+                TerminalThreadAgent::Pi => TerminalAgent::Pi,
+            }
+            .program()
+            .to_owned()
+        });
+        self.spawn_terminal(
+            TerminalId::new(),
+            working_directory,
+            None,
+            None,
+            None,
+            true,
+            true,
+            launch_command,
+            source,
+            window,
+            cx,
+        );
     }
 
     pub fn new_herdr_terminal(
@@ -2179,6 +2218,10 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !use_herdr {
+            self.new_terminal(workspace, source, window, cx);
+            return;
+        }
         if !self.supports_terminal(cx) {
             return;
         }
@@ -2215,7 +2258,7 @@ impl AgentPanel {
                 None,
                 true,
                 focus,
-                false,
+                None,
                 source,
                 window,
                 cx,
@@ -2395,7 +2438,7 @@ impl AgentPanel {
                             None,
                             true,
                             focus,
-                            false,
+                            None,
                             source,
                             window,
                             cx,
@@ -2502,7 +2545,7 @@ impl AgentPanel {
         created_at: Option<DateTime<Utc>>,
         select: bool,
         focus: bool,
-        run_init_command: bool,
+        launch_command: Option<String>,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2538,7 +2581,7 @@ impl AgentPanel {
         let init_command = herdr_session
             .map(|session| session.attach_command(self.project.read(cx).path_style(cx)))
             .or_else(|| agent_session.map(|session| session.resume_command()))
-            .or_else(|| Self::terminal_init_command(run_init_command, cx));
+            .or(launch_command);
         let is_herdr = herdr_session.is_some();
         let pty_session_id = metadata
             .as_ref()
@@ -2810,6 +2853,7 @@ impl AgentPanel {
         launch
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn terminal_init_command(run_init_command: bool, cx: &App) -> Option<String> {
         run_init_command
             .then(|| AgentSettings::get_global(cx).terminal_init_command.clone())
@@ -3220,7 +3264,7 @@ impl AgentPanel {
             Some(metadata.created_at),
             true,
             focus,
-            false,
+            None,
             source,
             window,
             cx,
@@ -8604,10 +8648,8 @@ mod tests {
 
         let (terminal_landed, spawn_gate) = futures::channel::oneshot::channel::<()>();
 
-        // `create_new_terminal` in the sidebar calls `new_terminal` and then
-        // focuses the panel, which activates it while the spawn is still in
-        // flight. The gate keeps the spawn in flight for as long as the test
-        // wants, instead of racing a real shell.
+        // The sidebar focuses the panel while a new terminal is still spawning.
+        // Hold the spawn until the panel activates to avoid racing a real shell.
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.test_terminal_spawn_gate = Some(spawn_gate);
             panel.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
@@ -8659,6 +8701,40 @@ mod tests {
         });
         let input = terminal.update(&mut cx, |terminal, _| terminal.take_input_log());
         assert!(input.is_empty(), "plain terminal must not launch Codex");
+    }
+
+    #[gpui::test]
+    async fn test_new_terminal_with_agent_runs_selected_agent(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.terminal_herdr_enabled = true;
+            settings.terminal_init_command = Some("codex".to_owned());
+            AgentSettings::override_global(settings, cx);
+        });
+
+        let (terminal_landed, spawn_gate) = futures::channel::oneshot::channel();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.test_terminal_spawn_gate = Some(spawn_gate);
+            panel.new_terminal_with_agent(
+                None,
+                Some(TerminalThreadAgent::Claude),
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
+        });
+        terminal_landed.send(()).expect("terminal spawn is pending");
+        cx.run_until_parked();
+
+        let terminal = panel.read_with(&cx, |panel, cx| {
+            let terminal_id = panel.active_terminal_id().expect("new terminal is active");
+            let terminal = &panel.terminals[&terminal_id];
+            assert!(terminal.herdr_session.is_none());
+            terminal.view.read(cx).terminal().clone()
+        });
+        let input = terminal.update(&mut cx, |terminal, _| terminal.take_input_log());
+        assert_eq!(input, [b"claude\r".to_vec()]);
     }
 
     #[gpui::test]
@@ -8989,6 +9065,7 @@ mod tests {
 
         let terminal_id = TerminalId::new();
         panel.update_in(&mut cx, |panel, window, cx| {
+            let launch_command = AgentPanel::terminal_init_command(true, cx);
             panel.spawn_terminal(
                 terminal_id,
                 // No working directory: the FakeFs project path doesn't exist on
@@ -8999,7 +9076,7 @@ mod tests {
                 None,
                 true,
                 true,
-                true,
+                launch_command,
                 AgentThreadSource::AgentPanel,
                 window,
                 cx,

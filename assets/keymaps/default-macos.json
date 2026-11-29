@@ -825,6 +825,13 @@
     },
   },
   {
+    "context": "ThreadsSidebar && thread_list",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-n": "agents_sidebar::NewTerminalThreadWithAgent",
+    },
+  },
+  {
     "context": "ThreadSwitcher",
     "bindings": {
       "ctrl-tab": "agents_sidebar::ToggleThreadSwitcher",
