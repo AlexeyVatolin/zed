@@ -16,8 +16,8 @@ use std::{
 };
 use task::{Shell, ShellBuilder, ShellKind, SpawnInTerminal};
 use terminal::{
-    Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
-    terminal_settings::TerminalSettings,
+    PersistentTerminal, Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
+    persistent_terminal_available, terminal_settings::TerminalSettings,
 };
 use util::{
     command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
@@ -38,7 +38,29 @@ impl Project {
         terminal_thread_id: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
-        self.create_terminal_shell_internal(cwd, false, Some(terminal_thread_id), cx)
+        self.create_terminal_shell_internal(cwd, false, Some(terminal_thread_id), None, cx)
+    }
+
+    pub fn create_persistent_agent_terminal_shell(
+        &mut self,
+        cwd: Option<PathBuf>,
+        terminal_thread_id: String,
+        pty_session_id: uuid::Uuid,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        let persistence = (cfg!(target_os = "macos") && self.remote_client.is_none()).then_some(
+            PersistentTerminal {
+                id: pty_session_id,
+                agent_state_path: Some(Self::terminal_agent_state_path(pty_session_id)),
+            },
+        );
+        self.create_terminal_shell_internal(cwd, false, Some(terminal_thread_id), persistence, cx)
+    }
+
+    pub fn terminal_agent_state_path(pty_session_id: uuid::Uuid) -> PathBuf {
+        paths::data_dir()
+            .join("terminal-agent-sessions")
+            .join(format!("{pty_session_id}.json"))
     }
 
     pub fn terminal_agent_session(
@@ -393,7 +415,23 @@ impl Project {
         cwd: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
-        self.create_terminal_shell_internal(cwd, false, None, cx)
+        self.restore_terminal_shell(cwd, None, cx)
+    }
+
+    pub fn restore_terminal_shell(
+        &mut self,
+        cwd: Option<PathBuf>,
+        persistent_session_id: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        let force_local = persistent_session_id.is_some();
+        let persistence = (cfg!(target_os = "macos")
+            && (force_local || (self.remote_client.is_none() && persistent_terminal_available())))
+        .then(|| PersistentTerminal {
+            id: persistent_session_id.unwrap_or_else(uuid::Uuid::new_v4),
+            agent_state_path: None,
+        });
+        self.create_terminal_shell_internal(cwd, force_local, None, persistence, cx)
     }
 
     /// Creates a local terminal even if the project is remote.
@@ -410,7 +448,11 @@ impl Project {
             // Local project: use project directory like normal terminals
             self.active_project_directory(cx).map(|p| p.to_path_buf())
         };
-        self.create_terminal_shell_internal(working_directory, true, None, cx)
+        let persistence = persistent_terminal_available().then(|| PersistentTerminal {
+            id: uuid::Uuid::new_v4(),
+            agent_state_path: None,
+        });
+        self.create_terminal_shell_internal(working_directory, true, None, persistence, cx)
     }
 
     /// Internal method for creating terminal shells.
@@ -421,6 +463,7 @@ impl Project {
         cwd: Option<PathBuf>,
         force_local: bool,
         terminal_thread_id: Option<String>,
+        persistence: Option<PersistentTerminal>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let path = cwd.map(|p| Arc::from(&*p));
@@ -491,6 +534,9 @@ impl Project {
             self.resolve_directory_environment(&env_shell, path.clone(), remote_client.clone(), cx);
 
         let lang_registry = self.languages.clone();
+        let hosted_agent = persistence
+            .as_ref()
+            .is_some_and(|options| options.agent_state_path.is_some());
         cx.spawn(async move |project, cx| {
             let mut agent_environment = HashMap::default();
             let remote_shell = if let Some(remote_shell_request) = remote_shell_request {
@@ -513,6 +559,7 @@ impl Project {
             let shell_program = remote_shell.as_ref().map(Shell::program).unwrap_or(shell);
             let shell_kind = ShellKind::new(&shell_program, path_style.is_windows());
             if remote_client.is_none()
+                && !hosted_agent
                 && let Some(terminal_thread_id) = terminal_thread_id.clone()
             {
                 agent_environment = project
@@ -548,7 +595,7 @@ impl Project {
             .await
             .unwrap_or_default();
 
-            if env.contains_key("ZED_TERMINAL_AGENT_SCRIPT") {
+            if hosted_agent || env.contains_key("ZED_TERMINAL_AGENT_SCRIPT") {
                 let integration_shell = env
                     .get("ZED_TERMINAL_AGENT_SHELL")
                     .map(String::as_str)
@@ -589,7 +636,7 @@ impl Project {
                             None => (settings.shell, env),
                         }
                     };
-                    anyhow::Ok(TerminalBuilder::new(
+                    anyhow::Ok(TerminalBuilder::new_with_persistence(
                         local_path.map(|path| path.to_path_buf()),
                         TerminalMode::interactive(),
                         shell,
@@ -604,11 +651,34 @@ impl Project {
                         cx,
                         activation_script,
                         path_style,
+                        persistence,
                     ))
                 })??
                 .await?;
             project.update(cx, move |this, cx| {
                 let terminal_handle = cx.new(|cx| builder.subscribe(cx));
+
+                if hosted_agent && let Some(terminal_thread_id) = terminal_thread_id.clone() {
+                    if let Some(session) = terminal_handle.read(cx).hosted_agent_session() {
+                        this.update_terminal_agent_session(
+                            terminal_thread_id.clone(),
+                            session.cloned(),
+                            cx,
+                        );
+                    }
+                    cx.subscribe(&terminal_handle, move |project, terminal, event, cx| {
+                        if matches!(event, terminal::Event::AgentSessionUpdated)
+                            && let Some(session) = terminal.read(cx).hosted_agent_session()
+                        {
+                            project.update_terminal_agent_session(
+                                terminal_thread_id.clone(),
+                                session.cloned(),
+                                cx,
+                            );
+                        }
+                    })
+                    .detach();
+                }
 
                 this.terminals
                     .local_handles

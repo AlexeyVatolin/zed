@@ -2369,6 +2369,7 @@ impl AgentPanel {
                         store.update(cx, |store, cx| {
                             store.save(
                                 TerminalThreadMetadata {
+                                    pty_session_id: None,
                                     terminal_id,
                                     title: name.clone().into(),
                                     custom_title: None,
@@ -2495,7 +2496,7 @@ impl AgentPanel {
     fn spawn_terminal(
         &mut self,
         terminal_id: TerminalId,
-        working_directory: Option<PathBuf>,
+        mut working_directory: Option<PathBuf>,
         custom_title: Option<SharedString>,
         initial_title: Option<SharedString>,
         created_at: Option<DateTime<Utc>>,
@@ -2511,8 +2512,23 @@ impl AgentPanel {
         // `ensure_thread_initialized` from treating a still-uninitialized panel
         // as empty and spawning a second, "initial" terminal on activation.
         self.pending_terminal_spawn = Some(terminal_id);
+        let mut metadata = Self::saved_terminal_metadata(terminal_id, cx);
+        if let Some(metadata) = metadata.as_mut()
+            && metadata.herdr_session.is_none()
+            && let Some(session) = metadata.agent_session_checkpoint().log_err().flatten()
+            && metadata.agent_session != session
+        {
+            working_directory = session
+                .as_ref()
+                .map(|session| session.working_directory.clone())
+                .or_else(|| metadata.working_directory.clone())
+                .or(working_directory);
+            metadata.agent_session = session;
+            TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(metadata.clone(), cx);
+            });
+        }
         let terminal_working_directory = working_directory.clone();
-        let metadata = Self::saved_terminal_metadata(terminal_id, cx);
         let herdr_session = metadata
             .as_ref()
             .and_then(|metadata| metadata.herdr_session.as_ref());
@@ -2524,7 +2540,14 @@ impl AgentPanel {
             .or_else(|| agent_session.map(|session| session.resume_command()))
             .or_else(|| Self::terminal_init_command(run_init_command, cx));
         let is_herdr = herdr_session.is_some();
-        let terminal_task = self.create_terminal_shell(working_directory, Some(terminal_id), cx);
+        let pty_session_id = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.pty_session_id)
+            .or_else(|| {
+                (!is_herdr && terminal::persistent_terminal_available()).then(uuid::Uuid::new_v4)
+            });
+        let terminal_task =
+            self.create_terminal_shell(working_directory, terminal_id, pty_session_id, cx);
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
         let project = self.project.downgrade();
@@ -2568,7 +2591,9 @@ impl AgentPanel {
                     window,
                     cx,
                 );
-                Self::write_terminal_init_command(&terminal_for_init_command, init_command, cx);
+                if !terminal_for_init_command.read(cx).is_reattached() {
+                    Self::write_terminal_init_command(&terminal_for_init_command, init_command, cx);
+                }
                 if is_herdr {
                     this.poll_herdr_session(terminal_id, window, cx);
                 }
@@ -2581,7 +2606,8 @@ impl AgentPanel {
     fn create_terminal_shell(
         &mut self,
         working_directory: Option<PathBuf>,
-        terminal_id: Option<TerminalId>,
+        terminal_id: TerminalId,
+        pty_session_id: Option<uuid::Uuid>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<terminal::Terminal>>> {
         // A real shell ties the spawn's timing to the host, so a test that needs
@@ -2596,14 +2622,19 @@ impl AgentPanel {
         }
 
         self.project.update(cx, |project, cx| {
-            if let Some(terminal_id) = terminal_id {
+            if let Some(pty_session_id) = pty_session_id {
+                project.create_persistent_agent_terminal_shell(
+                    working_directory,
+                    terminal_id.to_key_string(),
+                    pty_session_id,
+                    cx,
+                )
+            } else {
                 project.create_agent_terminal_shell(
                     working_directory,
                     terminal_id.to_key_string(),
                     cx,
                 )
-            } else {
-                project.create_terminal_shell(working_directory, cx)
             }
         })
     }
@@ -2897,6 +2928,7 @@ impl AgentPanel {
                     this.request_close_terminal_from_terminal_event(terminal_id, window, cx);
                 }
                 TerminalEvent::BlinkChanged(_)
+                | TerminalEvent::AgentSessionUpdated
                 | TerminalEvent::OutputReplaced
                 | TerminalEvent::SelectionsChanged
                 | TerminalEvent::NewNavigationTarget(_)
@@ -2908,6 +2940,12 @@ impl AgentPanel {
             .map(|title| title.to_string())
             .unwrap_or_default();
         let metadata = Self::saved_terminal_metadata(terminal_id, cx);
+        let hosted_agent_session = terminal_view
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .hosted_agent_session()
+            .map(|session| session.cloned());
         let mut terminal = AgentTerminal {
             view: terminal_view,
             title_editor: None,
@@ -2941,7 +2979,9 @@ impl AgentPanel {
         terminal.report_started_terminal_program(terminal_id, source, cx);
         let tracked_session = terminal.agent_session.clone();
         self.terminals.insert(terminal_id, terminal);
-        if tracked_session.is_some() {
+        if let Some(session) = hosted_agent_session {
+            self.update_terminal_agent_session(terminal_id, session, window, cx);
+        } else if tracked_session.is_some() {
             self.update_terminal_agent_session(terminal_id, tracked_session, window, cx);
         }
         self.persist_terminal_metadata(terminal_id, cx);
@@ -2981,19 +3021,31 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_terminal_internal(terminal_id, true, window, cx);
+        let Some(metadata) = self
+            .terminal_metadata(terminal_id, cx)
+            .filter(|metadata| metadata.pty_session_id.is_some())
+        else {
+            self.remove_closed_terminal(terminal_id, true, window, cx);
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { metadata.terminate_persistent_session() })
+                .await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => this.remove_closed_terminal(terminal_id, true, window, cx),
+                Err(error) => {
+                    this.workspace
+                        .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                        .log_err();
+                }
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
-    pub fn close_terminal_without_activating_draft(
-        &mut self,
-        terminal_id: TerminalId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_terminal_internal(terminal_id, false, window, cx);
-    }
-
-    fn close_terminal_internal(
+    pub fn remove_closed_terminal(
         &mut self,
         terminal_id: TerminalId,
         activate_draft_after_close: bool,
@@ -3006,13 +3058,14 @@ impl AgentPanel {
             self.pending_terminal_spawn = None;
         }
         self.dismiss_terminal_notifications(terminal_id, cx);
-        if self.terminals.remove(&terminal_id).is_none() {
-            return;
-        }
+        let removed_terminal = self.terminals.remove(&terminal_id).is_some();
         if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
             store.update(cx, |store, cx| {
                 store.delete(terminal_id, cx);
             });
+        }
+        if !removed_terminal {
+            return;
         }
         if was_active {
             self.base_view = BaseView::Uninitialized;
@@ -3129,6 +3182,12 @@ impl AgentPanel {
             working_directory: terminal.working_directory.clone(),
             herdr_session: terminal.herdr_session.clone(),
             agent_session: terminal.agent_session.clone(),
+            pty_session_id: terminal
+                .view
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .persistent_session_id(),
         })
     }
 
@@ -3156,7 +3215,10 @@ impl AgentPanel {
             .map(|session| session.working_directory.clone())
             .or_else(|| self.terminal_restore_working_directory(&metadata, workspace, cx));
         let initial_title = Self::terminal_restore_initial_title(&metadata);
-        if metadata.herdr_session.is_some() || metadata.agent_session.is_some() {
+        if metadata.herdr_session.is_some()
+            || metadata.agent_session.is_some()
+            || metadata.pty_session_id.is_some()
+        {
             TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.save(metadata.clone(), cx);
             });
@@ -8473,6 +8535,7 @@ mod tests {
         );
 
         let metadata = TerminalThreadMetadata {
+            pty_session_id: None,
             terminal_id: TerminalId::new(),
             title: "Dev Server".into(),
             custom_title: None,
@@ -8619,13 +8682,11 @@ mod tests {
     async fn test_running_herdr_adopts_the_existing_terminal(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.update(|_, cx| crate::terminal_thread_metadata_store::init(cx));
-        let terminal_id = panel
-            .update_in(&mut cx, |panel, window, cx| {
-                panel
-                    .insert_test_terminal("Shell", true, window, cx)
-                    .unwrap()
-            })
-            .unwrap();
+        let terminal_id = panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .insert_test_terminal("Shell", true, window, cx)
+                .unwrap()
+        });
         let session = util::terminal_agent::TerminalAgentSession {
             agent: util::terminal_agent::TerminalAgent::Herdr,
             session_id: Some("already-running".into()),
@@ -8657,11 +8718,9 @@ mod tests {
                 .update(&mut cx, |terminal, _| terminal.take_input_log())
                 .is_empty()
         );
-        panel
-            .update_in(&mut cx, |panel, window, cx| {
-                panel.request_close_terminal_from_terminal_event(terminal_id, window, cx);
-            })
-            .unwrap();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.request_close_terminal_from_terminal_event(terminal_id, window, cx);
+        });
         cx.run_until_parked();
         cx.read(|cx| {
             let store = TerminalThreadMetadataStore::global(cx).read(cx);
@@ -8674,6 +8733,18 @@ mod tests {
                     .unwrap()
                     .name,
                 "already-running"
+            );
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(!panel.has_terminal(terminal_id));
+            panel.remove_closed_terminal(terminal_id, true, window, cx);
+        });
+        cx.read(|cx| {
+            assert!(
+                TerminalThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(terminal_id)
+                    .is_none()
             );
         });
     }
@@ -8709,6 +8780,7 @@ mod tests {
                 working_directory: "/launch-folder".into(),
             };
             let metadata = TerminalThreadMetadata {
+                pty_session_id: None,
                 terminal_id: TerminalId::new(),
                 title: "Agent".into(),
                 custom_title: None,
@@ -8787,6 +8859,7 @@ mod tests {
             crate::terminal_thread_metadata_store::init(cx);
         });
         let metadata = TerminalThreadMetadata {
+            pty_session_id: None,
             terminal_id: TerminalId::new(),
             title: "Codex".into(),
             custom_title: None,
@@ -8841,6 +8914,7 @@ mod tests {
         });
 
         let metadata = TerminalThreadMetadata {
+            pty_session_id: None,
             terminal_id: TerminalId::new(),
             title: "Restored Terminal".into(),
             custom_title: None,
@@ -9017,6 +9091,7 @@ mod tests {
         });
 
         let metadata = TerminalThreadMetadata {
+            pty_session_id: None,
             terminal_id: TerminalId::new(),
             title: "Restored Terminal".into(),
             custom_title: None,
@@ -11627,6 +11702,7 @@ mod tests {
         let terminal_id = TerminalId::new();
         let now = Utc::now();
         let metadata = TerminalThreadMetadata {
+            pty_session_id: None,
             terminal_id,
             title: "Persisted Shell Title".into(),
             custom_title: None,
@@ -11680,6 +11756,7 @@ mod tests {
         let terminal_id = TerminalId::new();
         let now = Utc::now();
         let metadata = TerminalThreadMetadata {
+            pty_session_id: None,
             terminal_id,
             title: "Persisted Shell Title".into(),
             custom_title: None,

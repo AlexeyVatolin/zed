@@ -14217,6 +14217,7 @@ dependencies = [
  "url",
  "usvg",
  "util",
+ "uuid",
  "watch",
  "wax",
  "which",
@@ -18312,6 +18313,7 @@ dependencies = [
  "settings",
  "sysinfo 0.39.6",
  "task",
+ "terminal_host",
  "theme",
  "theme_settings",
  "thiserror 2.0.21",
@@ -18319,8 +18321,24 @@ dependencies = [
  "urlencoding",
  "util",
  "util_macros",
+ "uuid",
  "vte",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "terminal_host"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "libc",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+ "util",
+ "uuid",
+ "vte",
 ]
 
 [[package]]
@@ -18369,6 +18387,7 @@ dependencies = [
  "theme_settings",
  "ui",
  "util",
+ "uuid",
  "workspace",
  "zed_actions",
 ]

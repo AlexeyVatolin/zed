@@ -214,6 +214,9 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn to_item_events(_event: &Self::Event, _f: &mut dyn FnMut(ItemEvent)) {}
 
     fn deactivated(&mut self, _window: &mut Window, _: &mut Context<Self>) {}
+    fn will_close(&self, _cx: &App) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
     fn discarded(&self, _project: Entity<Project>, _window: &mut Window, _cx: &mut Context<Self>) {}
     fn on_removed(&self, _cx: &mut Context<Self>) {}
     fn workspace_deactivated(&mut self, _window: &mut Window, _: &mut Context<Self>) {}
@@ -522,6 +525,9 @@ pub trait ItemHandle: 'static + Send {
         cx: &mut Context<Workspace>,
     );
     fn deactivated(&self, window: &mut Window, cx: &mut App);
+    fn will_close(&self, _cx: &App) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
     fn on_removed(&self, cx: &mut App);
     fn workspace_deactivated(&self, window: &mut Window, cx: &mut App);
     fn navigate(&self, data: Arc<dyn Any + Send>, window: &mut Window, cx: &mut App) -> bool;
@@ -1027,6 +1033,10 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn deactivated(&self, window: &mut Window, cx: &mut App) {
         self.update(cx, |this, cx| this.deactivated(window, cx));
+    }
+
+    fn will_close(&self, cx: &App) -> Task<Result<()>> {
+        self.read(cx).will_close(cx)
     }
 
     fn on_removed(&self, cx: &mut App) {

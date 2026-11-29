@@ -1,5 +1,7 @@
 use gpui::{Context, Task};
 use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::{path::PathBuf, sync::Arc};
 
 #[cfg(target_os = "windows")]
@@ -9,10 +11,12 @@ use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, Updat
 
 use crate::{Event, Terminal};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ProcessIdGetter {
     handle: i32,
     fallback_pid: u32,
+    #[cfg(unix)]
+    hosted_foreground_pid: Option<Arc<AtomicU32>>,
 }
 
 impl ProcessIdGetter {
@@ -20,6 +24,8 @@ impl ProcessIdGetter {
         ProcessIdGetter {
             handle,
             fallback_pid,
+            #[cfg(unix)]
+            hosted_foreground_pid: None,
         }
     }
 
@@ -30,13 +36,24 @@ impl ProcessIdGetter {
 
 #[cfg(unix)]
 impl ProcessIdGetter {
+    pub(crate) fn for_hosted_pty(shell_pid: u32, foreground_pid: Arc<AtomicU32>) -> Self {
+        Self {
+            handle: -1,
+            fallback_pid: shell_pid,
+            hosted_foreground_pid: Some(foreground_pid),
+        }
+    }
+
     fn pid(&self) -> Option<Pid> {
         // Negative pid means error.
         // Zero pid means no foreground process group is set on the PTY yet.
         // Avoid killing the current process by returning a zero pid.
-        let pid = unsafe { libc::tcgetpgrp(self.handle) };
-        if pid > 0 {
-            return Some(Pid::from_u32(pid as u32));
+        let pid = match &self.hosted_foreground_pid {
+            Some(pid) => pid.load(Ordering::Relaxed),
+            None => u32::try_from(unsafe { libc::tcgetpgrp(self.handle) }).unwrap_or_default(),
+        };
+        if pid != 0 {
+            return Some(Pid::from_u32(pid));
         }
 
         if self.fallback_pid > 0 {

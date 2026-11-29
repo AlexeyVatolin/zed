@@ -252,6 +252,7 @@ impl TerminalView {
         let cursor_shape = TerminalSettings::get_global(cx).cursor_shape;
 
         let scroll_handle = TerminalScrollHandle::new(terminal.read(cx));
+        let needs_serialize = terminal.read(cx).persistent_session_id().is_some();
 
         let blink_manager = cx.new(|cx| {
             BlinkManager::new(
@@ -295,7 +296,7 @@ impl TerminalView {
             block_below_cursor: None,
             scroll_top: Pixels::ZERO,
             scroll_handle,
-            needs_serialize: false,
+            needs_serialize,
             custom_title: None,
             ime_state: None,
             self_handle: cx.entity().downgrade(),
@@ -1327,6 +1328,7 @@ fn subscribe_for_terminal_events(
                     ),
                 },
                 Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
+                Event::AgentSessionUpdated => {}
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                 Event::SelectionsChanged => {
                     window.invalidate_character_coordinates();
@@ -1574,6 +1576,14 @@ impl Render for TerminalView {
 
 impl Item for TerminalView {
     type Event = ItemEvent;
+
+    fn will_close(&self, cx: &App) -> Task<anyhow::Result<()>> {
+        let Some(id) = self.terminal().read(cx).persistent_session_id() else {
+            return Task::ready(Ok(()));
+        };
+        cx.background_executor()
+            .spawn(async move { terminal::terminate_detached_persistent_session(id) })
+    }
 
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
@@ -2014,18 +2024,20 @@ impl SerializableItem for TerminalView {
 
         let workspace_id = self.workspace_id?;
         let cwd = terminal.working_directory();
+        let pty_session_id = terminal.persistent_session_id();
         let custom_title = self.custom_title.clone();
         self.needs_serialize = false;
 
         let db = TerminalDb::global(cx);
         Some(cx.background_spawn(async move {
-            if let Some(cwd) = cwd {
-                db.save_working_directory(item_id, workspace_id, cwd)
-                    .await?;
-            }
-            db.save_custom_title(item_id, workspace_id, custom_title)
-                .await?;
-            Ok(())
+            db.save_terminal_state(
+                item_id,
+                workspace_id,
+                cwd,
+                custom_title,
+                pty_session_id.map(|id| id.to_string()),
+            )
+            .await
         }))
     }
 
@@ -2042,7 +2054,7 @@ impl SerializableItem for TerminalView {
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
-            let (cwd, custom_title) = cx
+            let (cwd, custom_title, pty_session_id) = cx
                 .update(|_window, cx| {
                     let db = TerminalDb::global(cx);
                     let from_db = db
@@ -2064,13 +2076,20 @@ impl SerializableItem for TerminalView {
                         .log_err()
                         .flatten()
                         .filter(|title| !title.trim().is_empty());
-                    (cwd, custom_title)
+                    let pty_session_id = db
+                        .get_pty_session_id(item_id, workspace_id)
+                        .log_err()
+                        .flatten()
+                        .and_then(|id| uuid::Uuid::parse_str(&id).log_err());
+                    (cwd, custom_title, pty_session_id)
                 })
                 .ok()
-                .unwrap_or((None, None));
+                .unwrap_or_default();
 
             let terminal = project
-                .update(cx, |project, cx| project.create_terminal_shell(cwd, cx))
+                .update(cx, |project, cx| {
+                    project.restore_terminal_shell(cwd, pty_session_id, cx)
+                })
                 .await?;
             cx.update(|window, cx| {
                 cx.new(|cx| {
@@ -2372,6 +2391,7 @@ mod tests {
                 view.scroll_handle.future_display_offset.set(Some(3));
                 view.hover = Some(HoverTarget {
                     tooltip: "stale".into(),
+                    resolved_path: None,
                     hovered_word: HoveredWord {
                         word: "stale".into(),
                         word_match: Range::new(

@@ -944,7 +944,7 @@ pub struct Sidebar {
     /// Threads in the database-backed regeneration path need their own loading
     /// state because they do not have a live `agent::Thread` to report it.
     regenerating_titles: HashSet<ThreadId>,
-    herdr_archiving: HashSet<TerminalId>,
+    terminal_archiving: HashSet<TerminalId>,
     /// Manual marks survive refreshes even while the terminal is visible.
     manually_unread_terminals: HashSet<TerminalId>,
     /// Starting a rename must seed the current title into the title editor,
@@ -1108,7 +1108,7 @@ impl Sidebar {
             hovered_thread_index: None,
             rename_target: None,
             regenerating_titles: HashSet::new(),
-            herdr_archiving: HashSet::new(),
+            terminal_archiving: HashSet::new(),
             manually_unread_terminals: HashSet::new(),
             suppress_next_rename_edit: false,
 
@@ -5358,6 +5358,9 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.terminal_archiving.contains(&metadata.terminal_id) {
+            return;
+        }
         if let ThreadEntryWorkspace::Closed {
             folder_paths,
             project_group_key,
@@ -5389,10 +5392,39 @@ impl Sidebar {
             return;
         }
 
+        if metadata.pty_session_id.is_some() {
+            self.terminal_archiving.insert(metadata.terminal_id);
+            let mut metadata = metadata.clone();
+            let workspace = workspace.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let terminal = metadata.clone();
+                let result = cx
+                    .background_spawn(async move { terminal.terminate_persistent_session() })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    this.terminal_archiving.remove(&metadata.terminal_id);
+                    match result {
+                        Ok(()) => {
+                            metadata.pty_session_id = None;
+                            this.close_terminal(&metadata, &workspace, window, cx);
+                        }
+                        Err(error) => {
+                            if let ThreadEntryWorkspace::Open(workspace) = &workspace {
+                                workspace
+                                    .update(cx, |workspace, cx| workspace.show_error(error, cx));
+                            } else {
+                                log::error!("cannot archive terminal: {error:#}");
+                            }
+                        }
+                    }
+                })
+            })
+            .detach_and_log_err(cx);
+            return;
+        }
+
         if let Some(session) = &metadata.herdr_session {
-            if !self.herdr_archiving.insert(metadata.terminal_id) {
-                return;
-            }
+            self.terminal_archiving.insert(metadata.terminal_id);
             let mut build_command = |args: &[String]| match workspace {
                 ThreadEntryWorkspace::Open(workspace) => agent_ui::herdr_terminal_thread::command(
                     workspace.read(cx).project().clone(),
@@ -5466,13 +5498,13 @@ impl Sidebar {
                 match result {
                     Ok(()) => {
                         this.update_in(cx, |this, window, cx| {
-                            this.herdr_archiving.remove(&metadata.terminal_id);
+                            this.terminal_archiving.remove(&metadata.terminal_id);
                             this.close_terminal_after_herdr_cleanup(&metadata, &workspace, window, cx)
                         })?;
                     }
                     Err(error) => {
                         this.update(cx, |this, _cx| {
-                            this.herdr_archiving.remove(&metadata.terminal_id);
+                            this.terminal_archiving.remove(&metadata.terminal_id);
                         })?;
                         if let ThreadEntryWorkspace::Open(workspace) = &workspace {
                             workspace
@@ -5600,11 +5632,12 @@ impl Sidebar {
             workspace.update(cx, |workspace, cx| {
                 if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                     panel.update(cx, |panel, cx| {
-                        if defer_draft_activation || !activate_panel_draft {
-                            panel.close_terminal_without_activating_draft(terminal_id, window, cx);
-                        } else {
-                            panel.close_terminal(terminal_id, window, cx);
-                        }
+                        panel.remove_closed_terminal(
+                            terminal_id,
+                            activate_panel_draft && !defer_draft_activation,
+                            window,
+                            cx,
+                        );
                     });
                 }
             });
@@ -7157,7 +7190,9 @@ impl Sidebar {
                     let unread_sidebar = sidebar.clone();
                     menu.entry("Mark as Unread", None, move |_window, cx| {
                         unread_sidebar
-                            .update(cx, |sidebar, cx| sidebar.mark_terminal_unread(terminal_id, cx))
+                            .update(cx, |sidebar, cx| {
+                                sidebar.mark_terminal_unread(terminal_id, cx)
+                            })
                             .log_err();
                     })
                     .entry("Rename Title", None, move |window, cx| {
