@@ -11,6 +11,7 @@ use agent_ui::terminal_thread_metadata_store::{
 use agent_ui::thread_metadata_store::{
     ThreadMetadata, ThreadMetadataStore, WorktreePaths, worktree_info_from_thread_paths,
 };
+use agent_ui::thread_unread_store::{ThreadUnreadStore, UnreadThread};
 use agent_ui::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
     fuzzy_match_positions,
@@ -50,7 +51,6 @@ use serde::{Deserialize, Serialize};
 use settings::{Settings as _, SettingsStore};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -945,8 +945,7 @@ pub struct Sidebar {
     /// state because they do not have a live `agent::Thread` to report it.
     regenerating_titles: HashSet<ThreadId>,
     terminal_archiving: HashSet<TerminalId>,
-    /// Manual marks survive refreshes even while the terminal is visible.
-    manually_unread_terminals: HashSet<TerminalId>,
+    window: gpui::AnyWindowHandle,
     /// Starting a rename must seed the current title into the title editor,
     /// so this prevents that BufferEdited event from being interpreted as user input.
     suppress_next_rename_edit: bool,
@@ -996,6 +995,10 @@ impl Sidebar {
         let focus_handle = cx.focus_handle();
         cx.on_focus_in(&focus_handle, window, Self::focus_in)
             .detach();
+        cx.observe_window_activation(window, |this, _, cx| {
+            this.schedule_update_entries(false, cx);
+        })
+        .detach();
 
         AgentThreadWorktreeLabelFlag::watch(cx);
 
@@ -1064,6 +1067,11 @@ impl Sidebar {
         })
         .detach();
 
+        cx.observe(&ThreadUnreadStore::global(cx), |this, _store, cx| {
+            this.schedule_update_entries(false, cx);
+        })
+        .detach();
+
         cx.observe(
             &TerminalThreadMetadataStore::global(cx),
             |this, _store, cx| {
@@ -1109,7 +1117,7 @@ impl Sidebar {
             rename_target: None,
             regenerating_titles: HashSet::new(),
             terminal_archiving: HashSet::new(),
-            manually_unread_terminals: HashSet::new(),
+            window: window.window_handle(),
             suppress_next_rename_edit: false,
 
             thread_last_accessed: HashMap::new(),
@@ -1575,7 +1583,7 @@ impl Sidebar {
     ///     - If you have no threads, and two workspaces for the worktree and the main workspace, make sure at least one is shown
     /// - Should always show every thread, associated with each workspace in the multiworkspace
     /// - After every build_contents, our "active" state should exactly match the current workspace's, current agent panel's current thread.
-    fn rebuild_contents(&mut self, cx: &App) {
+    fn rebuild_contents(&mut self, cx: &mut Context<Self>) {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
@@ -1589,12 +1597,15 @@ impl Sidebar {
 
         let query = self.filter_editor.read(cx).text(cx);
 
-        let previous = mem::take(&mut self.contents);
-
         let old_statuses = &self.live_thread_statuses;
+        let unread_store = ThreadUnreadStore::global(cx);
+        let unread = unread_store.read(cx);
+        let active_thread_is_visible =
+            cx.active_window() == Some(self.window) && AgentPanel::is_visible(mw.workspace(), cx);
 
         let mut entries = Vec::new();
-        let mut notified_threads = previous.notified_threads;
+        let mut notified_threads: HashSet<_> = unread.agent_threads().collect();
+        let mut unread_changes = Vec::new();
         let mut notified_terminals: HashSet<TerminalId> = HashSet::new();
         let mut new_live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)> =
             HashMap::new();
@@ -1624,18 +1635,6 @@ impl Sidebar {
         };
 
         let groups = mw.project_groups(cx);
-        let mut live_notified_terminal_ids = self.manually_unread_terminals.clone();
-        for workspace in &workspaces {
-            if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
-                live_notified_terminal_ids.extend(
-                    agent_panel
-                        .read(cx)
-                        .terminals(cx)
-                        .into_iter()
-                        .filter_map(|terminal| terminal.has_notification.then_some(terminal.id)),
-                );
-            }
-        }
 
         let mut all_paths: Vec<PathBuf> = groups
             .iter()
@@ -1695,8 +1694,9 @@ impl Sidebar {
                 |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
                     let worktrees =
                         worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
-                    let has_notification =
-                        live_notified_terminal_ids.contains(&metadata.terminal_id);
+                    let terminal_id = metadata.terminal_id;
+                    let has_notification = unread.contains(UnreadThread::Terminal(terminal_id))
+                        || unread.contains(UnreadThread::ManuallyMarkedTerminal(terminal_id));
                     TerminalEntry {
                         metadata,
                         workspace,
@@ -1983,12 +1983,17 @@ impl Sidebar {
                             .as_ref()
                             .and_then(|sid| old_statuses.get(sid))
                             .is_some_and(|(s, _)| *s == AgentThreadStatus::Running)
+                        && notified_threads.insert(thread.metadata.thread_id)
                     {
-                        notified_threads.insert(thread.metadata.thread_id);
+                        unread_changes.push((thread.metadata.thread_id, true));
                     }
 
-                    if is_active_thread && !thread.is_background {
-                        notified_threads.remove(&thread.metadata.thread_id);
+                    if active_thread_is_visible
+                        && is_active_thread
+                        && !thread.is_background
+                        && notified_threads.remove(&thread.metadata.thread_id)
+                    {
+                        unread_changes.push((thread.metadata.thread_id, false));
                     }
                 }
 
@@ -2023,16 +2028,19 @@ impl Sidebar {
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
                         if info.status == AgentThreadStatus::Completed
                             && old_status == Some(AgentThreadStatus::Running)
+                            && notified_threads.insert(thread_id)
                         {
-                            notified_threads.insert(thread_id);
+                            unread_changes.push((thread_id, true));
                         }
                     }
                 }
 
-                if is_active
+                if active_thread_is_visible
+                    && is_active
                     && let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref()
+                    && notified_threads.remove(thread_id)
                 {
-                    notified_threads.remove(thread_id);
+                    unread_changes.push((*thread_id, false));
                 }
             }
 
@@ -2196,6 +2204,14 @@ impl Sidebar {
         }
 
         notified_threads.retain(|id| current_thread_ids.contains(id));
+
+        if !unread_changes.is_empty() {
+            unread_store.update(cx, |store, cx| {
+                for (thread_id, unread) in unread_changes {
+                    store.set(UnreadThread::Agent(thread_id), unread, cx);
+                }
+            });
+        }
 
         self.thread_last_accessed
             .retain(|id, _| current_thread_ids.contains(id));
@@ -4858,9 +4874,9 @@ impl Sidebar {
     }
 
     fn mark_terminal_unread(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
-        self.manually_unread_terminals.insert(terminal_id);
-        self.update_entries(cx);
-        cx.notify();
+        ThreadUnreadStore::global(cx).update(cx, |store, cx| {
+            store.set(UnreadThread::ManuallyMarkedTerminal(terminal_id), true, cx);
+        });
     }
 
     fn activate_terminal_entry(
@@ -4871,10 +4887,13 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.manually_unread_terminals.remove(&metadata.terminal_id) {
-            self.update_entries(cx);
-            cx.notify();
-        }
+        ThreadUnreadStore::global(cx).update(cx, |store, cx| {
+            store.set(
+                UnreadThread::ManuallyMarkedTerminal(metadata.terminal_id),
+                false,
+                cx,
+            );
+        });
         match workspace {
             ThreadEntryWorkspace::Open(workspace) => {
                 self.activate_terminal_in_workspace(&workspace, metadata, retain, window, cx);
@@ -5531,7 +5550,6 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let terminal_id = metadata.terminal_id;
-        self.manually_unread_terminals.remove(&terminal_id);
         let is_active = self
             .active_entry
             .as_ref()

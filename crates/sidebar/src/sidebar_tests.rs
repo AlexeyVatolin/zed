@@ -3449,9 +3449,7 @@ async fn test_closing_last_agent_panel_terminal_restores_empty_header(cx: &mut T
 }
 
 #[gpui::test]
-async fn test_agent_panel_terminal_metadata_remains_visible_after_panel_is_removed(
-    cx: &mut TestAppContext,
-) {
+async fn test_unread_terminal_remains_visible_after_panel_is_removed(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -3465,6 +3463,11 @@ async fn test_agent_panel_terminal_metadata_remains_visible_after_panel_is_remov
             panel.insert_test_terminal("Dev Server", true, window, cx)
         })
         .expect("test terminal should be inserted");
+    cx.update(|_, cx| {
+        ThreadUnreadStore::global(cx).update(cx, |store, cx| {
+            store.set(UnreadThread::Terminal(terminal_id), true, cx);
+        });
+    });
     cx.run_until_parked();
 
     workspace.update_in(cx, |workspace, window, cx| {
@@ -3483,7 +3486,8 @@ async fn test_agent_panel_terminal_metadata_remains_visible_after_panel_is_remov
 
     sidebar.read_with(cx, |sidebar, _cx| {
         assert!(sidebar.contents.entries.iter().any(|entry| {
-            matches!(entry, ListEntry::Terminal(terminal) if terminal.metadata.terminal_id == terminal_id)
+            matches!(entry, ListEntry::Terminal(terminal)
+                if terminal.metadata.terminal_id == terminal_id && terminal.has_notification)
         }));
     });
 }
@@ -6084,6 +6088,13 @@ async fn test_background_thread_completion_triggers_notification(cx: &mut TestAp
             "v [project-a]",
             "  Hello * (!)",
         ]
+    );
+
+    type_in_search(&sidebar, "no results", cx);
+    type_in_search(&sidebar, "", cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project-a]", "  Hello * (!)"]
     );
 }
 

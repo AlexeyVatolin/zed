@@ -45,6 +45,7 @@ use crate::terminal_thread_metadata_store::{
     normalize_terminal_custom_title, terminal_title_without_prefix,
 };
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
+use crate::thread_unread_store::{ThreadUnreadStore, UnreadThread};
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
     NewNativeAgentThreadFromSummary,
@@ -215,7 +216,7 @@ fn terminal_program_to_report(
     program_to_report
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct TerminalId(uuid::Uuid);
 
 impl TerminalId {
@@ -1088,7 +1089,6 @@ struct AgentTerminal {
     agent_session: Option<util::terminal_agent::TerminalAgentSession>,
     working_directory: Option<PathBuf>,
     created_at: DateTime<Utc>,
-    has_notification: bool,
     search_bar: Option<Entity<BufferSearchBar>>,
     notification_windows: Vec<WindowHandle<AgentNotification>>,
     notification_subscriptions: Vec<Subscription>,
@@ -2791,16 +2791,7 @@ impl AgentPanel {
         } else {
             None
         };
-        if started
-            && self
-                .terminals
-                .get_mut(&terminal_id)
-                .is_some_and(|terminal| {
-                    let was_notified = terminal.has_notification;
-                    terminal.has_notification = false;
-                    was_notified
-                })
-        {
+        if started && Self::set_terminal_unread(terminal_id, false, cx) {
             self.dismiss_terminal_notifications(terminal_id, cx);
         }
         if changed || marked_initial_command {
@@ -2965,7 +2956,6 @@ impl AgentPanel {
                 .or_else(|| metadata.and_then(|metadata| metadata.agent_session)),
             working_directory,
             created_at: created_at.unwrap_or_else(Utc::now),
-            has_notification: false,
             search_bar: None,
             notification_windows: Vec::new(),
             notification_subscriptions: Vec::new(),
@@ -3000,11 +2990,10 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
+        if !self.has_terminal(terminal_id) {
             return;
-        };
-        let had_notification = terminal.has_notification;
-        terminal.has_notification = false;
+        }
+        let had_notification = Self::set_terminal_unread(terminal_id, false, cx);
         if had_notification {
             self.dismiss_terminal_notifications(terminal_id, cx);
         }
@@ -3412,21 +3401,11 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_terminal_visible(terminal_id, window, cx) {
+        if !self.has_terminal(terminal_id) || self.active_terminal_visible(terminal_id, window, cx)
+        {
             return;
         }
-        let newly_notified = {
-            let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
-                return;
-            };
-            if terminal.has_notification {
-                false
-            } else {
-                terminal.has_notification = true;
-                true
-            }
-        };
-        if newly_notified {
+        if Self::set_terminal_unread(terminal_id, true, cx) {
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
             #[cfg(feature = "audio")]
@@ -3436,6 +3415,12 @@ impl AgentPanel {
             );
             self.show_terminal_notification(terminal_id, window, cx);
         }
+    }
+
+    fn set_terminal_unread(terminal_id: TerminalId, unread: bool, cx: &mut App) -> bool {
+        ThreadUnreadStore::global(cx).update(cx, |store, cx| {
+            store.set(UnreadThread::Terminal(terminal_id), unread, cx)
+        })
     }
 
     fn show_terminal_notification(
@@ -3694,10 +3679,8 @@ impl AgentPanel {
             return;
         }
         if self.active_terminal_visible(terminal_id, window, cx)
-            && let Some(terminal) = self.terminals.get_mut(&terminal_id)
-            && terminal.has_notification
+            && Self::set_terminal_unread(terminal_id, false, cx)
         {
-            terminal.has_notification = false;
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
         }
@@ -4144,13 +4127,15 @@ impl AgentPanel {
     }
 
     pub fn terminals(&self, cx: &App) -> Vec<AgentPanelTerminalInfo> {
+        let unread_store = ThreadUnreadStore::global(cx);
+        let unread_store = unread_store.read(cx);
         self.terminals
             .iter()
             .map(|(id, terminal)| AgentPanelTerminalInfo {
                 id: *id,
                 title: terminal.title(cx),
                 created_at: terminal.created_at,
-                has_notification: terminal.has_notification,
+                has_notification: unread_store.contains(UnreadThread::Terminal(*id)),
                 custom_title: terminal.custom_title(cx),
                 working_directory: terminal.working_directory.clone(),
             })
@@ -5145,10 +5130,8 @@ impl AgentPanel {
                     let focus_handle = terminal.view.focus_handle(cx);
                     self._active_thread_focus_subscription =
                         Some(
-                            cx.on_focus_in(&focus_handle, window, move |this, _window, cx| {
-                                if let Some(terminal) = this.terminals.get_mut(&terminal_id) {
-                                    terminal.has_notification = false;
-                                }
+                            cx.on_focus_in(&focus_handle, window, move |_, _window, cx| {
+                                Self::set_terminal_unread(terminal_id, false, cx);
                                 cx.emit(AgentPanelEvent::ActiveViewFocused);
                                 cx.notify();
                             }),
@@ -12216,6 +12199,8 @@ mod tests {
             }}})
         };
         panel.update_in(&mut cx, |panel, window, cx| {
+            let unread_store = ThreadUnreadStore::global(cx);
+            let unread_terminal = UnreadThread::Terminal(herdr_terminal_id);
             panel
                 .terminals
                 .get_mut(&herdr_terminal_id)
@@ -12237,28 +12222,28 @@ mod tests {
                     .unwrap()
                     .is_working
             );
-            assert!(!panel.terminals[&herdr_terminal_id].has_notification);
+            assert!(!unread_store.read(cx).contains(unread_terminal));
             panel.update_herdr_session_from_snapshot(
                 herdr_terminal_id,
                 &snapshot("idle"),
                 window,
                 cx,
             );
-            assert!(panel.terminals[&herdr_terminal_id].has_notification);
+            assert!(unread_store.read(cx).contains(unread_terminal));
             panel.update_herdr_session_from_snapshot(
                 herdr_terminal_id,
                 &snapshot("working"),
                 window,
                 cx,
             );
-            assert!(!panel.terminals[&herdr_terminal_id].has_notification);
+            assert!(!unread_store.read(cx).contains(unread_terminal));
             panel.update_herdr_session_from_snapshot(
                 herdr_terminal_id,
                 &snapshot("idle"),
                 window,
                 cx,
             );
-            assert!(panel.terminals[&herdr_terminal_id].has_notification);
+            assert!(unread_store.read(cx).contains(unread_terminal));
         });
     }
 

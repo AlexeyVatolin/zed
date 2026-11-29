@@ -21,6 +21,7 @@ use crate::{
     TerminalId,
     herdr_terminal_thread::HerdrTerminalSession,
     thread_metadata_store::{WorktreePaths, worktree_paths_from_columns},
+    thread_unread_store::{ThreadUnreadStore, UnreadThread},
 };
 
 pub fn init(cx: &mut App) {
@@ -430,6 +431,10 @@ impl TerminalThreadMetadataStore {
     }
 
     pub fn delete(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        ThreadUnreadStore::global(cx).update(cx, |unread, cx| {
+            unread.set(UnreadThread::Terminal(terminal_id), false, cx);
+            unread.set(UnreadThread::ManuallyMarkedTerminal(terminal_id), false, cx);
+        });
         if let Some(terminal) = self.terminals.remove(&terminal_id) {
             if let Some(ids) = self.terminals_by_paths.get_mut(terminal.folder_paths()) {
                 ids.remove(&terminal_id);
@@ -449,6 +454,7 @@ impl TerminalThreadMetadataStore {
     }
 
     fn new(db: TerminalThreadMetadataDb, cx: &mut Context<Self>) -> Self {
+        ThreadUnreadStore::init_global(cx);
         let (tx, rx) = async_channel::unbounded();
         let _db_operations_task = cx.background_spawn({
             let db = db.clone();
