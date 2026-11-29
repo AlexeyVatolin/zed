@@ -29,6 +29,7 @@ use util::{ResultExt as _, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
 
 use crate::DEFAULT_THREAD_TITLE;
+use crate::thread_unread_store::{ThreadUnreadStore, UnreadThread};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThreadId(uuid::Uuid);
@@ -1182,6 +1183,9 @@ impl ThreadMetadataStore {
     }
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        ThreadUnreadStore::global(cx).update(cx, |unread, cx| {
+            unread.set(UnreadThread::Agent(thread_id), false, cx);
+        });
         if let Some(thread) = self.threads.get(&thread_id) {
             if let Some(sid) = &thread.session_id {
                 self.threads_by_session.remove(sid);
@@ -1227,6 +1231,7 @@ impl ThreadMetadataStore {
     }
 
     fn new(db: ThreadMetadataDb, cx: &mut Context<Self>) -> Self {
+        ThreadUnreadStore::init_global(cx);
         let weak_store = cx.weak_entity();
 
         cx.observe_new::<crate::ConversationView>(move |_view, _window, cx| {
