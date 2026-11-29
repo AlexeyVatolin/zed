@@ -80,7 +80,9 @@ use git_ui_core::worktree_service::{RemoteBranchName, worktree_create_targets};
 use zed_actions::editor::{MoveDown, MoveUp};
 use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
-use zed_actions::agents_sidebar::{FocusSidebarFilter, ToggleThreadSwitcher};
+use zed_actions::agents_sidebar::{
+    FocusSidebarFilter, NewTerminalThreadWithAgent, TerminalThreadAgent, ToggleThreadSwitcher,
+};
 
 use crate::thread_switcher::{
     ThreadSwitcher, ThreadSwitcherEntry, ThreadSwitcherEvent, ThreadSwitcherSelection,
@@ -119,7 +121,7 @@ enum SerializedSidebarView {
 #[derive(Clone, Copy)]
 enum NewEntryTarget {
     LastCreatedKind,
-    Terminal,
+    Terminal(Option<TerminalThreadAgent>),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -135,6 +137,8 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_agent: Option<TerminalThreadAgent>,
 }
 
 #[derive(Debug, Default)]
@@ -969,6 +973,8 @@ pub struct Sidebar {
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
+    terminal_agent_menu_handle: PopoverMenuHandle<ContextMenu>,
+    terminal_agent: Option<TerminalThreadAgent>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     worktree_default_branches: HashMap<ProjectGroupKey, DefaultBranchCache>,
@@ -1130,6 +1136,8 @@ impl Sidebar {
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
+            terminal_agent_menu_handle: PopoverMenuHandle::default(),
+            terminal_agent: None,
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
             worktree_default_branches: HashMap::new(),
@@ -1561,7 +1569,9 @@ impl Sidebar {
             let workspace = task.await?;
             this.update_in(cx, |this, window, cx| match target {
                 NewEntryTarget::LastCreatedKind => this.create_new_entry(&workspace, window, cx),
-                NewEntryTarget::Terminal => this.create_new_terminal(&workspace, window, cx),
+                NewEntryTarget::Terminal(agent) => {
+                    this.create_new_terminal(&workspace, agent, window, cx)
+                }
             })?;
             anyhow::Ok(())
         })
@@ -3660,6 +3670,9 @@ impl Sidebar {
         let mut dispatch_context = KeyContext::new_with_defaults(cx.platform_info().os);
         dispatch_context.add("ThreadsSidebar");
         dispatch_context.add("menu");
+        if matches!(self.view, SidebarView::ThreadList) {
+            dispatch_context.add("thread_list");
+        }
 
         let is_archived_search_focused = matches!(&self.view, SidebarView::Archive(archive) if archive.read(cx).is_filter_editor_focused(window, cx));
 
@@ -7320,17 +7333,44 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        self.create_terminal_thread_in_group(None, window, cx);
+    }
 
+    fn new_terminal_thread_with_agent(
+        &mut self,
+        action: &NewTerminalThreadWithAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if let Some(agent) = action.agent.or(self.terminal_agent) {
+            self.create_terminal_thread_in_group(Some(agent), window, cx);
+        } else {
+            self.terminal_agent_menu_handle.toggle(window, cx);
+        }
+    }
+
+    fn create_terminal_thread_in_group(
+        &mut self,
+        agent: Option<TerminalThreadAgent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(key) = self.selected_group_key() {
             self.set_group_expanded(&key, true, cx);
             self.selection = None;
             if let Some(workspace) = self.workspace_for_group(&key, cx) {
-                self.create_new_terminal(&workspace, window, cx);
+                self.create_new_terminal(&workspace, agent, window, cx);
             } else {
-                self.open_workspace_and_create_entry(&key, NewEntryTarget::Terminal, window, cx);
+                self.open_workspace_and_create_entry(
+                    &key,
+                    NewEntryTarget::Terminal(agent),
+                    window,
+                    cx,
+                );
             }
         } else if let Some(workspace) = self.active_workspace(cx) {
-            self.create_new_terminal(&workspace, window, cx);
+            self.create_new_terminal(&workspace, agent, window, cx);
         }
     }
 
@@ -7537,7 +7577,7 @@ impl Sidebar {
         }
 
         if self.should_create_terminal_for_workspace(workspace, cx) {
-            self.create_new_terminal(workspace, window, cx);
+            self.create_new_terminal(workspace, None, window, cx);
         } else {
             self.create_new_thread(workspace, window, cx);
         }
@@ -7594,6 +7634,7 @@ impl Sidebar {
     fn create_new_terminal(
         &mut self,
         workspace: &Entity<Workspace>,
+        agent: Option<TerminalThreadAgent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7612,7 +7653,13 @@ impl Sidebar {
         workspace.update(cx, |workspace, cx| {
             if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                 panel.update(cx, |panel, cx| {
-                    panel.new_terminal(Some(workspace), AgentThreadSource::Sidebar, window, cx);
+                    panel.new_terminal_with_agent(
+                        Some(workspace),
+                        agent,
+                        AgentThreadSource::Sidebar,
+                        window,
+                        cx,
+                    );
                 });
             }
             workspace.focus_panel::<AgentPanel>(window, cx);
@@ -7966,6 +8013,7 @@ impl Sidebar {
                                 )
                             }),
                     )
+                    .child(self.render_terminal_agent_button(cx))
             })
             .when(right_window_controls, |this| {
                 this
@@ -7974,6 +8022,68 @@ impl Sidebar {
                     .when(no_open_projects, |this| this.justify_end())
                     .children(Self::render_right_window_controls(window, cx))
             })
+    }
+
+    fn render_terminal_agent_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let sidebar = cx.weak_entity();
+        let focus_handle = self.focus_handle.clone();
+        let last_agent = self.terminal_agent;
+        PopoverMenu::new("terminal-agent-menu")
+            .with_handle(self.terminal_agent_menu_handle.clone())
+            .menu(move |window, cx| {
+                let sidebar = sidebar.clone();
+                Some(ContextMenu::build(window, cx, |mut menu, window, cx| {
+                    menu = menu.header("New Terminal Thread");
+                    for (label, agent) in [
+                        ("Codex", TerminalThreadAgent::Codex),
+                        ("Claude Code", TerminalThreadAgent::Claude),
+                        ("Pi", TerminalThreadAgent::Pi),
+                    ] {
+                        let sidebar = sidebar.clone();
+                        menu = menu.toggleable_entry(
+                            label,
+                            last_agent == Some(agent),
+                            IconPosition::End,
+                            Some(Box::new(NewTerminalThreadWithAgent { agent: Some(agent) })),
+                            move |window, cx| {
+                                sidebar
+                                    .update(cx, |sidebar, cx| {
+                                        if sidebar.terminal_agent != Some(agent) {
+                                            sidebar.terminal_agent = Some(agent);
+                                            sidebar.serialize(cx);
+                                            cx.notify();
+                                        }
+                                        sidebar.create_terminal_thread_in_group(
+                                            Some(agent),
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            },
+                        );
+                    }
+                    menu.select_toggled_or_first(window, cx);
+                    menu
+                }))
+            })
+            .anchor(gpui::Anchor::TopRight)
+            .trigger_with_tooltip(
+                IconButton::new("new-terminal-with-agent", IconName::Terminal)
+                    .icon_size(IconSize::Small),
+                move |window, cx| {
+                    if last_agent.is_some() {
+                        Tooltip::text("Choose Agent for New Terminal Thread")(window, cx)
+                    } else {
+                        Tooltip::for_action_in(
+                            "New Terminal Thread with Agent",
+                            &NewTerminalThreadWithAgent::default(),
+                            &focus_handle,
+                            cx,
+                        )
+                    }
+                },
+            )
     }
 
     fn render_left_window_controls(window: &Window, cx: &mut App) -> Option<AnyElement> {
@@ -8483,6 +8593,7 @@ impl WorkspaceSidebar for Sidebar {
                 SidebarView::ThreadList => SerializedSidebarView::ThreadList,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
+            terminal_agent: self.terminal_agent,
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -8494,6 +8605,7 @@ impl WorkspaceSidebar for Sidebar {
         cx: &mut Context<Self>,
     ) {
         if let Some(serialized) = serde_json::from_str::<SerializedSidebar>(state).log_err() {
+            self.terminal_agent = serialized.terminal_agent;
             // Legacy widths other than the old 300-pixel default imply a manual resize
             if let Some(width) = serialized
                 .width
@@ -8553,6 +8665,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::rename_selected_thread))
             .on_action(cx.listener(Self::new_thread_in_group))
             .on_action(cx.listener(Self::new_terminal_thread))
+            .on_action(cx.listener(Self::new_terminal_thread_with_agent))
             .on_action(cx.listener(Self::toggle_archive))
             .on_action(cx.listener(Self::focus_sidebar_filter))
             .on_action(cx.listener(Self::on_toggle_thread_switcher))
