@@ -964,12 +964,6 @@ async fn test_open_path_prompt_relative_to(cx: &mut TestAppContext) {
             }),
         )
         .await;
-    cx.update_global::<SettingsStore, _>(|store, cx| {
-        store.update_user_settings(cx, |settings| {
-            settings.workspace.use_system_path_prompts = Some(false);
-        });
-    });
-
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));

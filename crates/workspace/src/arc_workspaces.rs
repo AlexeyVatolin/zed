@@ -14,14 +14,27 @@ use crate::{MultiWorkspace, SerializedWorkspaceLocation, WorkspaceDb};
 #[derive(RegisterSetting)]
 struct ArcSettings {
     connections: Vec<SshConnection>,
+    local: Option<ArcWorkspacesConfig>,
 }
 
 impl Settings for ArcSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self {
             connections: content.remote.ssh_connections.clone().unwrap_or_default(),
+            local: content.workspace.arc_workspaces.clone(),
         }
     }
+}
+
+pub fn local_config(cx: &App) -> Option<ArcWorkspacesConfig> {
+    if !cfg!(unix) {
+        return None;
+    }
+    ArcSettings::get_global(cx)
+        .local
+        .as_ref()
+        .filter(|config| !config.types.is_empty())
+        .cloned()
 }
 
 pub fn ssh_connection(options: &RemoteConnectionOptions, cx: &App) -> Option<SshConnection> {
@@ -147,28 +160,43 @@ if [[ -e "$mount" ]]; then rm -r -- "$mount"; fi
 if [[ -e "$store" ]]; then rm -r -- "$store"; fi
 "#;
 
-async fn run_script(
-    connection: &Arc<dyn RemoteConnection>,
+fn script_command(
+    connection: Option<&dyn RemoteConnection>,
     script: &str,
     arguments: &[String],
-) -> Result<String> {
+) -> Result<util::command::Command> {
     let mut args = vec![
         "-c".to_owned(),
         script.to_owned(),
         "zed-arc-workspace".to_owned(),
     ];
     args.extend_from_slice(arguments);
-    let command = connection.build_command(
-        Some("bash".into()),
-        &args,
-        &Default::default(),
-        None,
-        None,
-        Interactive::No,
-    )?;
-    let output = util::command::new_command(command.program)
-        .args(command.args)
-        .envs(command.env)
+    let command = if let Some(connection) = connection {
+        let spec = connection.build_command(
+            Some("bash".into()),
+            &args,
+            &Default::default(),
+            None,
+            None,
+            Interactive::No,
+        )?;
+        let mut command = util::command::new_command(spec.program);
+        command.args(spec.args).envs(spec.env);
+        command
+    } else {
+        let mut command = util::command::new_command("bash");
+        command.args(args);
+        command
+    };
+    Ok(command)
+}
+
+async fn run_script(
+    connection: Option<&dyn RemoteConnection>,
+    script: &str,
+    arguments: &[String],
+) -> Result<String> {
+    let output = script_command(connection, script, arguments)?
         .output()
         .await?;
     ensure!(
@@ -180,7 +208,7 @@ async fn run_script(
 }
 
 pub async fn create_workspace(
-    connection: &Arc<dyn RemoteConnection>,
+    connection: Option<&dyn RemoteConnection>,
     config: &ArcWorkspacesConfig,
     name: String,
     workspace_type: String,
@@ -255,7 +283,7 @@ pub async fn delete_workspace(
 ) -> Result<()> {
     validate_metadata(workspace)?;
     run_script(
-        connection,
+        Some(connection.as_ref()),
         DELETE_SCRIPT,
         &[
             workspace.name.clone(),
@@ -462,10 +490,7 @@ pub async fn finish_deletion(
 mod tests {
     use super::*;
     use std::{
-        collections::BTreeMap,
-        os::unix::fs::PermissionsExt,
-        path::PathBuf,
-        process::{Command, Output},
+        collections::BTreeMap, os::unix::fs::PermissionsExt, path::PathBuf, process::Output,
     };
 
     struct ArcFixture {
@@ -543,18 +568,16 @@ printf 'git version arc2git-zed\n'
                 .join(self.mount().to_string_lossy().replace('/', "_"))
         }
         fn run(&self, script: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Output> {
-            Ok(Command::new("bash")
-                .arg("-c")
-                .arg(script)
-                .arg("zed-arc-workspace")
-                .args(args)
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let mut command = script_command(None, script, &args)?;
+            command
                 .env("HOME", &self.home)
                 .env(
                     "PATH",
                     format!("{}:/usr/bin:/bin", self.directory.path().display()),
                 )
-                .envs(env.iter().copied())
-                .output()?)
+                .envs(env.iter().copied());
+            Ok(gpui::block_on(command.output())?)
         }
         fn create(&self) -> Result<Output> {
             let output = self.run(

@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
 use crate::{
-    CenteredPaddingSettings, CommandAliasTarget, DelayMs, DockPosition, DockSide, InactiveOpacity,
-    ShowIndentGuides, ShowScrollbar, serialize_optional_f32_with_two_decimal_places,
+    ArcWorkspacesConfig, CenteredPaddingSettings, CommandAliasTarget, DelayMs, DockPosition,
+    DockSide, InactiveOpacity, ShowIndentGuides, ShowScrollbar,
+    serialize_optional_f32_with_two_decimal_places,
 };
 
 #[with_fallible_options]
@@ -92,9 +93,12 @@ pub struct WorkspaceSettingsContent {
     pub accessible_mode: Option<bool>,
     /// Whether to use the system provided dialogs for Open and Save As.
     /// When set to false, Zed will use the built-in keyboard-first pickers.
+    /// When unset, Open uses Zed's built-in picker and Save As uses the system dialog.
     ///
-    /// Default: true
+    /// Default: null
     pub use_system_path_prompts: Option<bool>,
+    /// Mount root and project types for Arc workspaces created on this machine.
+    pub arc_workspaces: Option<ArcWorkspacesConfig>,
     /// Whether to use the system provided prompts.
     /// When set to false, Zed will use the built-in prompts.
     /// Note that this setting has no effect on Linux, where Zed will always

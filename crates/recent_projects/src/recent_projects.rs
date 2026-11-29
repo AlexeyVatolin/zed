@@ -1,5 +1,7 @@
 mod arc_workspace_modal;
-pub use arc_workspace_modal::{delete_arc_workspace, open_arc_workspace_modal};
+pub use arc_workspace_modal::{
+    delete_arc_workspace, open_arc_workspace_modal, open_local_arc_workspace_modal,
+};
 mod dev_container_suggest;
 pub mod disconnected_overlay;
 mod remote_connections;

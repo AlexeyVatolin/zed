@@ -3551,7 +3551,11 @@ impl Workspace {
         // TODO: If `on_prompt_for_open_path` is set, we should always use it
         // rather than gating on `use_system_path_prompts`. This would let tests
         // inject a mock without also having to disable the setting.
-        if !lister.is_local(cx) || !WorkspaceSettings::get_global(cx).use_system_path_prompts {
+        if !lister.is_local(cx)
+            || !WorkspaceSettings::get_global(cx)
+                .use_system_path_prompts
+                .unwrap_or(false)
+        {
             let prompt = self.on_prompt_for_open_path.take().unwrap();
             let rx = prompt(self, lister, mode, window, cx);
             self.on_prompt_for_open_path = Some(prompt);
@@ -3612,7 +3616,9 @@ impl Workspace {
     ) -> oneshot::Receiver<Option<Vec<PathBuf>>> {
         if self.project.read(cx).is_via_collab()
             || self.project.read(cx).is_via_remote_server()
-            || !WorkspaceSettings::get_global(cx).use_system_path_prompts
+            || !WorkspaceSettings::get_global(cx)
+                .use_system_path_prompts
+                .unwrap_or(true)
         {
             let prompt = self.on_prompt_for_new_path.take().unwrap();
             let rx = prompt(self, lister, suggested_name, window, cx);

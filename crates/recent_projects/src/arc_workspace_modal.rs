@@ -11,10 +11,33 @@ use settings::{ArcWorkspacesConfig, SshConnection};
 use ui::{ContextMenu, DropdownMenu, DropdownStyle, ModalHeader, prelude::*};
 use util::ResultExt;
 use workspace::{
-    DismissDecision, ModalView, MultiWorkspace, OpenOptions, Workspace, arc_workspaces,
+    DismissDecision, ModalView, MultiWorkspace, OpenMode, OpenOptions, Workspace,
+    WorkspaceMatching, arc_workspaces,
 };
 
 use crate::open_remote_project;
+
+pub fn open_local_arc_workspace_modal(
+    source: &Entity<Workspace>,
+    create_new_window: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(config) = arc_workspaces::local_config(cx) else {
+        return;
+    };
+    let source = source.clone();
+    let window = window.window_handle();
+    cx.defer(move |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                source.update(cx, |source, cx| {
+                    show_arc_workspace_modal(source, config, None, create_new_window, window, cx);
+                });
+            })
+            .log_err();
+    });
+}
 
 pub fn open_arc_workspace_modal(
     source: &Entity<Workspace>,
@@ -62,19 +85,18 @@ fn open_connected_arc_workspace_modal(
                     return Ok(());
                 };
                 source.update_in(cx, |source_workspace, window, cx| {
-                    let weak = cx.entity().downgrade();
-                    source_workspace.toggle_modal(window, cx, |window, cx| {
-                        ArcWorkspaceModal::new(
-                            weak,
+                    show_arc_workspace_modal(
+                        source_workspace,
+                        config,
+                        Some(RemoteArcWorkspace {
                             options,
                             server,
-                            config,
                             session,
-                            create_new_window,
-                            window,
-                            cx,
-                        )
-                    });
+                        }),
+                        create_new_window,
+                        window,
+                        cx,
+                    );
                 })?;
                 Ok(())
             }
@@ -85,6 +107,20 @@ fn open_connected_arc_workspace_modal(
             }
         })
         .detach();
+}
+
+fn show_arc_workspace_modal(
+    source: &mut Workspace,
+    config: ArcWorkspacesConfig,
+    remote: Option<RemoteArcWorkspace>,
+    create_new_window: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let weak = cx.entity().downgrade();
+    source.toggle_modal(window, cx, |window, cx| {
+        ArcWorkspaceModal::new(weak, config, remote, create_new_window, window, cx)
+    });
 }
 
 pub fn delete_arc_workspace(
@@ -137,12 +173,17 @@ pub fn delete_arc_workspace(
     })
 }
 
-struct ArcWorkspaceModal {
-    source: WeakEntity<Workspace>,
+#[derive(Clone)]
+struct RemoteArcWorkspace {
     options: RemoteConnectionOptions,
     server: SshConnection,
-    config: ArcWorkspacesConfig,
     session: Entity<RemoteClient>,
+}
+
+struct ArcWorkspaceModal {
+    source: WeakEntity<Workspace>,
+    config: ArcWorkspacesConfig,
+    remote: Option<RemoteArcWorkspace>,
     name_editor: Entity<Editor>,
     workspace_type: String,
     create_new_window: bool,
@@ -153,10 +194,8 @@ struct ArcWorkspaceModal {
 impl ArcWorkspaceModal {
     fn new(
         source: WeakEntity<Workspace>,
-        options: RemoteConnectionOptions,
-        server: SshConnection,
         config: ArcWorkspacesConfig,
-        session: Entity<RemoteClient>,
+        remote: Option<RemoteArcWorkspace>,
         create_new_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -169,10 +208,8 @@ impl ArcWorkspaceModal {
         let workspace_type = config.types.keys().next().cloned().unwrap_or_default();
         Self {
             source,
-            options,
-            server,
             config,
-            session,
+            remote,
             name_editor,
             workspace_type,
             create_new_window,
@@ -197,21 +234,27 @@ impl ArcWorkspaceModal {
             cx.notify();
             return;
         }
-        let Some(connection) = self.session.read(cx).remote_connection() else {
-            self.error = Some("Remote connection is unavailable".into());
-            cx.notify();
-            return;
+        let connection = match &self.remote {
+            Some(remote) => {
+                let Some(connection) = remote.session.read(cx).remote_connection() else {
+                    self.error = Some("Remote connection is unavailable".into());
+                    cx.notify();
+                    return;
+                };
+                Some(connection)
+            }
+            None => None,
         };
         let Some(source) = self.source.upgrade() else {
             return;
         };
         let config = self.config.clone();
-        let server = self.server.clone();
-        let options = self.options.clone();
+        let remote = self.remote.clone();
         let workspace_type = self.workspace_type.clone();
         let app_state = source.read(cx).app_state().clone();
         let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-        let requesting_window = if self.create_new_window {
+        let create_new_window = self.create_new_window;
+        let requesting_window = if create_new_window {
             None
         } else {
             window_handle
@@ -221,18 +264,24 @@ impl ArcWorkspaceModal {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result: Result<()> = async {
-                let workspace =
-                    arc_workspaces::create_workspace(&connection, &config, name, workspace_type)
-                        .await?;
-                let saved = cx.update(|cx| {
-                    arc_workspaces::save_workspace(
-                        server,
-                        workspace.clone(),
-                        app_state.fs.clone(),
-                        cx,
-                    )
-                });
-                saved.await??;
+                let arc_workspace = arc_workspaces::create_workspace(
+                    connection.as_deref(),
+                    &config,
+                    name,
+                    workspace_type,
+                )
+                .await?;
+                if let Some(remote) = &remote {
+                    let saved = cx.update(|cx| {
+                        arc_workspaces::save_workspace(
+                            remote.server.clone(),
+                            arc_workspace.clone(),
+                            app_state.fs.clone(),
+                            cx,
+                        )
+                    });
+                    saved.await??;
+                }
                 this.update(cx, |modal, cx| {
                     modal.creating = false;
                     cx.notify();
@@ -242,17 +291,40 @@ impl ArcWorkspaceModal {
                         source.update(cx, |source, cx| source.hide_modal(window, cx))
                     })?;
                 }
-                open_remote_project(
-                    options,
-                    vec![PathBuf::from(workspace.project_path)],
-                    app_state,
-                    OpenOptions {
-                        requesting_window,
-                        ..Default::default()
-                    },
-                    cx,
-                )
-                .await?;
+                let path = PathBuf::from(arc_workspace.project_path);
+                if let Some(remote) = remote {
+                    open_remote_project(
+                        remote.options,
+                        vec![path],
+                        app_state,
+                        OpenOptions {
+                            requesting_window,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                    .await?;
+                } else if let Some(requesting_window) = requesting_window {
+                    requesting_window
+                        .update(cx, |multi_workspace, window, cx| {
+                            multi_workspace.open_project(vec![path], OpenMode::Activate, window, cx)
+                        })?
+                        .await?;
+                } else {
+                    cx.update(|cx| {
+                        workspace::open_paths(
+                            &[path],
+                            app_state,
+                            OpenOptions {
+                                open_mode: OpenMode::NewWindow,
+                                workspace_matching: WorkspaceMatching::None,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    })
+                    .await?;
+                }
                 Ok(())
             }
             .await;
@@ -319,7 +391,13 @@ impl Render for ArcWorkspaceModal {
                 v_flex()
                     .p_4()
                     .gap_3()
-                    .child(Label::new(self.options.display_name()).color(Color::Muted))
+                    .child(
+                        Label::new(self.remote.as_ref().map_or_else(
+                            || "Local Machine".into(),
+                            |remote| remote.options.display_name(),
+                        ))
+                        .color(Color::Muted),
+                    )
                     .child(Label::new("Name"))
                     .child(
                         div()
@@ -348,7 +426,7 @@ impl Render for ArcWorkspaceModal {
                     })
                     .when(self.creating, |view| {
                         view.child(
-                            Label::new("Mounting Arcadia and opening the remote folder…")
+                            Label::new("Mounting Arcadia and opening the project…")
                                 .color(Color::Muted),
                         )
                     }),
@@ -381,6 +459,46 @@ impl Render for ArcWorkspaceModal {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn opens_arc_workspace_modal_with_local_types(cx: &mut TestAppContext) {
+        let app_state = cx.update(workspace::AppState::test);
+        cx.update(|cx| {
+            settings::update_settings_file_with_completion(
+                app_state.fs.clone(),
+                cx,
+                |settings, _| {
+                    settings.workspace.arc_workspaces = Some(ArcWorkspacesConfig {
+                        mount_root: "~/local-arc-workspaces".into(),
+                        types: [("Project".into(), "path/to/project".into())]
+                            .into_iter()
+                            .collect(),
+                    });
+                },
+            )
+        })
+        .await
+        .expect("settings completion")
+        .expect("save local Arc configuration");
+        cx.run_until_parked();
+
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (source, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.update(|window, cx| open_local_arc_workspace_modal(&source, false, window, cx));
+        cx.run_until_parked();
+
+        source.read_with(cx, |source, cx| {
+            let modal = source
+                .active_modal::<ArcWorkspaceModal>(cx)
+                .expect("local Arc workspace modal");
+            let modal = modal.read(cx);
+            assert!(modal.remote.is_none());
+            assert_eq!(modal.config.mount_root, "~/local-arc-workspaces");
+            assert_eq!(modal.workspace_type, "Project");
+        });
+    }
 
     #[gpui::test]
     async fn cancelling_deletion_preserves_the_remote_project(cx: &mut TestAppContext) {
