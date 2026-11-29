@@ -1495,7 +1495,7 @@ pub struct RemoteProject {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
 pub struct ArcWorkspacesConfig {
-    /// Remote directory in which Arcadia is mounted. `~` refers to the remote user's home.
+    /// Directory in which Arcadia is mounted. `~` refers to the home directory on the machine running Arc.
     pub mount_root: String,
     /// Maps workspace type names to paths relative to the Arcadia mount.
     pub types: BTreeMap<String, String>,

@@ -413,6 +413,24 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                             cx.emit(DismissEvent);
                         }))
                 })
+                .when(
+                    workspace::arc_workspaces::local_config(cx).is_some(),
+                    |this| {
+                        let workspace = self.workspace.clone();
+                        this.child(
+                            ButtonLike::new("create_local_arc_workspace")
+                                .child(Label::new("Create Local Arc Workspace…"))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        crate::open_local_arc_workspace_modal(
+                                            &workspace, false, window, cx,
+                                        );
+                                        cx.emit(DismissEvent);
+                                    }
+                                })),
+                        )
+                    },
+                )
                 .child(
                     ButtonLike::new("open_remote_folder")
                         .child(

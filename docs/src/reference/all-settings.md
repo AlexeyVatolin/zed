@@ -5447,13 +5447,13 @@ Positive integer values
 
 ## Use System Path Prompts
 
-- Description: Whether to use the system provided dialogs for Open and Save As. When set to false, Zed will use the built-in keyboard-first pickers.
+- Description: Whether to use system dialogs for Open and Save As. The default uses Zed's built-in picker for Open and the system dialog for Save As. Set to false to use Zed's pickers for both.
 - Setting: `use_system_path_prompts`
-- Default: `true`
+- Default: `null`
 
 **Options**
 
-`boolean` values
+`boolean` or `null`
 
 ## Use System Prompts
 

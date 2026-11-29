@@ -2948,6 +2948,19 @@ impl Sidebar {
                                     );
                                 },
                             );
+                        } else if workspace.read(cx).project().read(cx).is_local()
+                            && workspace::arc_workspaces::local_config(cx).is_some()
+                        {
+                            let workspace = workspace.clone();
+                            menu = menu.separator().entry(
+                                "Create Arc Workspace…",
+                                None,
+                                move |window, cx| {
+                                    recent_projects::open_local_arc_workspace_modal(
+                                        &workspace, false, window, cx,
+                                    );
+                                },
+                            );
                         }
                     }
 
