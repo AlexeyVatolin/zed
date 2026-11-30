@@ -929,8 +929,8 @@ pub mod agents_sidebar {
         pub select_last: bool,
     }
 
-    /// Opens a terminal thread with the specified CLI agent or the last agent chosen from the sidebar menu.
-    /// Opens the menu if neither is set.
+    /// Opens a terminal thread with the specified CLI agent or the last terminal agent chosen in the window.
+    /// Opens a plain terminal when neither is set.
     #[derive(PartialEq, Clone, Deserialize, JsonSchema, Default, Action)]
     #[action(namespace = agents_sidebar)]
     #[serde(deny_unknown_fields)]

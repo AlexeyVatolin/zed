@@ -973,7 +973,6 @@ pub struct Sidebar {
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
-    terminal_agent_menu_handle: PopoverMenuHandle<ContextMenu>,
     terminal_agent: Option<TerminalThreadAgent>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
@@ -1136,7 +1135,6 @@ impl Sidebar {
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
-            terminal_agent_menu_handle: PopoverMenuHandle::default(),
             terminal_agent: None,
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
@@ -7356,11 +7354,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        if let Some(agent) = action.agent.or(self.terminal_agent) {
-            self.create_terminal_thread_in_group(Some(agent), window, cx);
-        } else {
-            self.terminal_agent_menu_handle.toggle(window, cx);
-        }
+        self.create_terminal_thread_in_group(action.agent.or(self.terminal_agent), window, cx);
     }
 
     fn create_terminal_thread_in_group(
@@ -8026,7 +8020,6 @@ impl Sidebar {
                                 )
                             }),
                     )
-                    .child(self.render_terminal_agent_button(cx))
             })
             .when(right_window_controls, |this| {
                 this
@@ -8035,68 +8028,6 @@ impl Sidebar {
                     .when(no_open_projects, |this| this.justify_end())
                     .children(Self::render_right_window_controls(window, cx))
             })
-    }
-
-    fn render_terminal_agent_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let sidebar = cx.weak_entity();
-        let focus_handle = self.focus_handle.clone();
-        let last_agent = self.terminal_agent;
-        PopoverMenu::new("terminal-agent-menu")
-            .with_handle(self.terminal_agent_menu_handle.clone())
-            .menu(move |window, cx| {
-                let sidebar = sidebar.clone();
-                Some(ContextMenu::build(window, cx, |mut menu, window, cx| {
-                    menu = menu.header("New Terminal Thread");
-                    for (label, agent) in [
-                        ("Codex", TerminalThreadAgent::Codex),
-                        ("Claude Code", TerminalThreadAgent::Claude),
-                        ("Pi", TerminalThreadAgent::Pi),
-                    ] {
-                        let sidebar = sidebar.clone();
-                        menu = menu.toggleable_entry(
-                            label,
-                            last_agent == Some(agent),
-                            IconPosition::End,
-                            Some(Box::new(NewTerminalThreadWithAgent { agent: Some(agent) })),
-                            move |window, cx| {
-                                sidebar
-                                    .update(cx, |sidebar, cx| {
-                                        if sidebar.terminal_agent != Some(agent) {
-                                            sidebar.terminal_agent = Some(agent);
-                                            sidebar.serialize(cx);
-                                            cx.notify();
-                                        }
-                                        sidebar.create_terminal_thread_in_group(
-                                            Some(agent),
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                            },
-                        );
-                    }
-                    menu.select_toggled_or_first(window, cx);
-                    menu
-                }))
-            })
-            .anchor(gpui::Anchor::TopRight)
-            .trigger_with_tooltip(
-                IconButton::new("new-terminal-with-agent", IconName::Terminal)
-                    .icon_size(IconSize::Small),
-                move |window, cx| {
-                    if last_agent.is_some() {
-                        Tooltip::text("Choose Agent for New Terminal Thread")(window, cx)
-                    } else {
-                        Tooltip::for_action_in(
-                            "New Terminal Thread with Agent",
-                            &NewTerminalThreadWithAgent::default(),
-                            &focus_handle,
-                            cx,
-                        )
-                    }
-                },
-            )
     }
 
     fn render_left_window_controls(window: &Window, cx: &mut App) -> Option<AnyElement> {
@@ -8566,6 +8497,18 @@ impl WorkspaceSidebar for Sidebar {
 
     fn has_notifications(&self, _cx: &App) -> bool {
         !self.contents.notified_threads.is_empty() || !self.contents.notified_terminals.is_empty()
+    }
+
+    fn terminal_thread_agent(&self) -> Option<TerminalThreadAgent> {
+        self.terminal_agent
+    }
+
+    fn set_terminal_thread_agent(&mut self, agent: TerminalThreadAgent, cx: &mut Context<Self>) {
+        if self.terminal_agent != Some(agent) {
+            self.terminal_agent = Some(agent);
+            self.serialize(cx);
+            cx.notify();
+        }
     }
 
     fn is_threads_list_view_active(&self) -> bool {
