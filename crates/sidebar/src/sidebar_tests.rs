@@ -3318,8 +3318,10 @@ fn setup_sidebar_with_agent_panel(
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn test_terminal_agent_shortcut_opens_picker_in_threads_sidebar(cx: &mut TestAppContext) {
-    let project = init_test_project("/my-project", cx).await;
+async fn test_terminal_agent_menu_and_shortcut_from_agent_panel_and_sidebar(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| {
         let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
             settings::DEFAULT_KEYMAP_PATH,
@@ -3327,46 +3329,114 @@ async fn test_terminal_agent_shortcut_opens_picker_in_threads_sidebar(cx: &mut T
         )
         .expect("load the macOS keymap");
         cx.bind_keys(bindings);
+        AgentSettings::override_global(
+            AgentSettings {
+                terminal_herdr_enabled: true,
+                ..AgentSettings::get_global(cx).clone()
+            },
+            cx,
+        );
     });
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-    let sidebar = setup_sidebar(&multi_workspace, cx);
-    cx.update(|window, cx| {
-        let workspace = multi_workspace.read(cx).workspace();
-        let focus_handle = workspace.read(cx).focus_handle(cx);
-        focus_handle.focus(window, cx);
-    });
-    cx.simulate_keystrokes("cmd-n");
-    assert!(!sidebar.read_with(cx, |sidebar, _| {
-        sidebar.terminal_agent_menu_handle.is_deployed()
-    }));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
-    sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.focus_handle.focus(window, cx);
-    });
-    cx.run_until_parked();
-    cx.simulate_keystrokes("cmd-n");
-    assert!(sidebar.read_with(cx, |sidebar, _| {
-        sidebar.terminal_agent_menu_handle.is_deployed()
-    }));
+    let open_menu = |cx: &mut VisualTestContext| {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&agent_ui::ToggleNewThreadMenu, window, cx);
+        });
+        simulate_frames(cx);
+    };
+    let click = |selector: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    };
+    let assert_terminal = |cx: &mut VisualTestContext,
+                           expected_input: Option<&str>,
+                           launch: &dyn Fn(&mut VisualTestContext)| {
+        let previous_count = panel.read_with(cx, |panel, cx| panel.terminals(cx).len());
+        let release = panel.update(cx, |panel, _| panel.gate_test_terminal_spawn());
+        launch(cx);
+        release.send(()).expect("a terminal spawn is pending");
+        cx.run_until_parked();
+        let terminal = panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.terminals(cx).len(), previous_count + 1);
+            panel
+                .visible_terminal_view()
+                .unwrap()
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        let input = terminal.update(cx, |terminal, _| terminal.take_input_log());
+        let expected_input: Vec<_> = expected_input
+            .into_iter()
+            .map(|command| command.as_bytes().to_vec())
+            .collect();
+        assert_eq!(input, expected_input);
+    };
 
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<AgentPanel>(window, cx);
+    });
     simulate_frames(cx);
-    cx.simulate_keystrokes("down enter");
+    assert_terminal(cx, None, &|cx| cx.simulate_keystrokes("cmd-n"));
+
+    open_menu(cx);
+    click("MENU_SUBMENU-Terminal", cx);
+    simulate_frames(cx);
+    assert_terminal(cx, Some("codex\r"), &|cx| click("MENU_ITEM-Codex", cx));
+
     let saved_sidebar = sidebar.read_with(cx, |sidebar, cx| {
-        assert_eq!(sidebar.terminal_agent, Some(TerminalThreadAgent::Claude));
+        assert_eq!(sidebar.terminal_agent, Some(TerminalThreadAgent::Codex));
         sidebar.serialized_state(cx).expect("serialize sidebar")
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.terminal_agent = None;
         sidebar.restore_serialized_state(&saved_sidebar, window, cx);
-        sidebar.focus_handle.focus(window, cx);
     });
-    cx.run_until_parked();
+
+    open_menu(cx);
+    assert_terminal(cx, None, &|cx| click("MENU_ITEM-Terminal", cx));
+    simulate_frames(cx);
+    assert_terminal(cx, Some("codex\r"), &|cx| cx.simulate_keystrokes("cmd-n"));
+
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+    panel.update_in(cx, |panel, window, cx| {
+        let conversation = panel.active_conversation_view().expect("active chat");
+        conversation.read(cx).focus_handle(cx).focus(window, cx);
+    });
+    simulate_frames(cx);
+    assert_terminal(cx, Some("codex\r"), &|cx| cx.simulate_keystrokes("cmd-n"));
+
+    focus_sidebar(&sidebar, cx);
+    simulate_frames(cx);
+    assert_terminal(cx, Some("codex\r"), &|cx| cx.simulate_keystrokes("cmd-n"));
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.focus_sidebar_filter(&FocusSidebarFilter, window, cx);
+    });
+    simulate_frames(cx);
+    assert_terminal(cx, Some("codex\r"), &|cx| cx.simulate_keystrokes("cmd-n"));
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.show_archive(window, cx);
+    });
+    simulate_frames(cx);
+    assert_terminal(cx, Some("codex\r"), &|cx| cx.simulate_keystrokes("cmd-n"));
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_handle(cx).focus(window, cx);
+    });
+    simulate_frames(cx);
+    let terminal_count = panel.read_with(cx, |panel, cx| panel.terminals(cx).len());
     cx.simulate_keystrokes("cmd-n");
-    sidebar.read_with(cx, |sidebar, _| {
-        assert!(!sidebar.terminal_agent_menu_handle.is_deployed());
-        assert_eq!(sidebar.terminal_agent, Some(TerminalThreadAgent::Claude));
-    });
+    cx.run_until_parked();
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.terminals(cx).len()),
+        terminal_count
+    );
 }
 
 #[gpui::test]

@@ -29,7 +29,7 @@ use zed_actions::{
         ResetAgentZoom, ResetOnboarding, ResolveConflictedFilesWithAgent,
         ResolveConflictsWithAgent, ReviewBranchDiff, SelectAgent,
     },
-    agents_sidebar::TerminalThreadAgent,
+    agents_sidebar::{NewTerminalThreadWithAgent, TerminalThreadAgent},
     assistant::{
         FocusAgent, ManageSkills, OpenGlobalAgentsMdRules, OpenProjectAgentsMdRules, Toggle,
         ToggleFocus,
@@ -97,8 +97,9 @@ use terminal_view::TerminalView;
 use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, ContextMenuEntry, GradientFade, IconButton, KeyBinding, PopoverMenu,
-    PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*, utils::WithRemSize,
+    ContextMenu, ContextMenuEntry, ContextMenuSubmenu, GradientFade, IconButton, KeyBinding,
+    PopoverMenu, PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*,
+    utils::WithRemSize,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -1263,7 +1264,7 @@ pub struct AgentPanel {
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
     herdr_install_in_progress: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     #[cfg(test)]
     test_herdr_session_names: std::collections::VecDeque<Result<std::collections::HashSet<String>>>,
@@ -1705,7 +1706,7 @@ impl AgentPanel {
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
             herdr_install_in_progress: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_terminal_spawn_gate: None,
             #[cfg(test)]
             test_herdr_session_names: Default::default(),
@@ -2149,6 +2150,24 @@ impl AgentPanel {
             self.set_selected_agent_and_persist(agent, cx);
             self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
             cx.notify();
+        }
+    }
+
+    fn terminal_thread_agent(window: &Window, cx: &App) -> Option<TerminalThreadAgent> {
+        let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+        multi_workspace
+            .read(cx)
+            .sidebar()?
+            .terminal_thread_agent(cx)
+    }
+
+    fn remember_terminal_thread_agent(agent: TerminalThreadAgent, window: &Window, cx: &mut App) {
+        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                if let Some(sidebar) = multi_workspace.sidebar() {
+                    sidebar.set_terminal_thread_agent(agent, cx);
+                }
+            });
         }
     }
 
@@ -2656,7 +2675,7 @@ impl AgentPanel {
         // A real shell ties the spawn's timing to the host, so a test that needs
         // to observe the panel mid-spawn installs a gate and gets a display-only
         // terminal when it releases it.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(gate) = self.test_terminal_spawn_gate.take() {
             return cx.spawn(async move |this, cx| {
                 gate.await.ok();
@@ -6706,7 +6725,7 @@ impl AgentPanel {
             let agent_server_store = agent_server_store;
 
             Rc::new(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |menu, _window, cx| {
+                Some(ContextMenu::build(window, cx, |menu, window, cx| {
                     menu.context(focus_handle.clone())
                         .item(
                             ContextMenuEntry::new("Zed Agent")
@@ -6740,32 +6759,60 @@ impl AgentPanel {
                                 }),
                         )
                         .when(supports_terminal, |menu| {
-                            menu.item(
-                                ContextMenuEntry::new("Terminal")
-                                    .action(Box::new(NewTerminalThread))
-                                    .icon(IconName::Terminal)
-                                    .icon_color(Color::Muted)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_terminal(
-                                                                Some(workspace),
-                                                                AgentThreadSource::AgentPanel,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
+                            let open_terminal = {
+                                let workspace = workspace.clone();
+                                move |agent: Option<TerminalThreadAgent>,
+                                      window: &mut Window,
+                                      cx: &mut App| {
+                                    if let Some(agent) = agent {
+                                        Self::remember_terminal_thread_agent(agent, window, cx);
+                                    }
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        workspace.update(cx, |workspace, cx| {
+                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.new_terminal_with_agent(
+                                                        Some(workspace),
+                                                        agent,
+                                                        AgentThreadSource::AgentPanel,
+                                                        window,
+                                                        cx,
+                                                    );
                                                 });
                                             }
+                                        });
+                                    }
+                                }
+                            };
+                            let selected_terminal_agent = Self::terminal_thread_agent(window, cx);
+                            menu.item(
+                                ContextMenuSubmenu::new("Terminal", {
+                                    let open_terminal = open_terminal.clone();
+                                    move |mut submenu, _, _| {
+                                        for (label, agent) in [
+                                            ("Codex", TerminalThreadAgent::Codex),
+                                            ("Claude Code", TerminalThreadAgent::Claude),
+                                            ("Pi", TerminalThreadAgent::Pi),
+                                        ] {
+                                            let open_terminal = open_terminal.clone();
+                                            submenu = submenu.toggleable_entry(
+                                                label,
+                                                selected_terminal_agent == Some(agent),
+                                                IconPosition::End,
+                                                Some(Box::new(NewTerminalThreadWithAgent {
+                                                    agent: Some(agent),
+                                                })),
+                                                move |window, cx| {
+                                                    open_terminal(Some(agent), window, cx)
+                                                },
+                                            );
                                         }
-                                    }),
+                                        submenu
+                                    }
+                                })
+                                .icon(IconName::Terminal)
+                                .icon_color(Color::Muted)
+                                .primary_handler(move |window, cx| open_terminal(None, window, cx)),
                             )
                             .item(
                                 ContextMenuEntry::new("Herdr Terminal Thread")
@@ -7441,6 +7488,20 @@ impl Render for AgentPanel {
             .on_action(cx.listener(|this, action: &NewThread, window, cx| {
                 this.new_thread(action, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, action: &NewTerminalThreadWithAgent, window, cx| {
+                    cx.stop_propagation();
+                    this.new_terminal_with_agent(
+                        None,
+                        action
+                            .agent
+                            .or_else(|| Self::terminal_thread_agent(window, cx)),
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .on_action(cx.listener(|this, _: &NewTerminalThread, window, cx| {
                 cx.stop_propagation();
                 this.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
@@ -7663,6 +7724,13 @@ impl AgentPanel {
         );
         self.draft_thread = Some(thread.conversation_view.clone());
         self.set_base_view(thread.into(), true, window, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gate_test_terminal_spawn(&mut self) -> futures::channel::oneshot::Sender<()> {
+        let (release, gate) = futures::channel::oneshot::channel();
+        self.test_terminal_spawn_gate = Some(gate);
+        release
     }
 
     #[cfg(any(test, feature = "test-support"))]

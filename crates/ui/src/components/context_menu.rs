@@ -215,6 +215,7 @@ pub struct ContextMenuSubmenu {
     icon: Option<IconName>,
     icon_color: Option<Color>,
     disabled: bool,
+    primary_handler: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     builder: Rc<dyn Fn(ContextMenu, &mut Window, &mut Context<ContextMenu>) -> ContextMenu>,
 }
 
@@ -230,6 +231,7 @@ impl ContextMenuSubmenu {
             icon: None,
             icon_color: None,
             disabled: false,
+            primary_handler: None,
             builder: Rc::new(builder),
         }
     }
@@ -252,6 +254,13 @@ impl ContextMenuSubmenu {
 
     pub fn icon_color(mut self, color: Color) -> Self {
         self.icon_color = Some(color);
+        self
+    }
+
+    /// Gives the main row its own action. The chevron and Right Arrow open the submenu.
+    /// Runs an action when the row is clicked or confirmed. The chevron and Right Arrow open the submenu.
+    pub fn primary_handler(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.primary_handler = Some(Rc::new(handler));
         self
     }
 
@@ -996,6 +1005,11 @@ impl ContextMenu {
             if submenu.disabled {
                 return;
             }
+            if let Some(handler) = submenu.primary_handler.clone() {
+                handler(window, cx);
+                self.finish_confirm(window, cx);
+                return;
+            }
             self.open_submenu(
                 ix,
                 submenu.builder.clone(),
@@ -1646,6 +1660,7 @@ impl ContextMenu {
             ..
         } = submenu;
         let disabled = *disabled;
+        let has_primary_action = submenu.primary_handler.is_some();
         let toggle_state = Some(ix) == self.selected_index
             || matches!(
                 &self.submenu_state,
@@ -1663,6 +1678,7 @@ impl ContextMenu {
 
         div()
             .id(("context-menu-submenu-trigger", ix))
+            .debug_selector(|| format!("MENU_ITEM-{label}"))
             .relative()
             .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, _| {
                 // This prevents on_hover(false) from closing the submenu during a click.
@@ -1687,7 +1703,9 @@ impl ContextMenu {
                     this.suppress_focus_selection = true;
                     window.focus(&this.focus_handle, cx);
                     this.hover_target = HoverTarget::MainMenu;
-                    if let Some(ContextMenuItem::Submenu(submenu)) = this.items.get(ix) {
+                    if !has_primary_action
+                        && let Some(ContextMenuItem::Submenu(submenu)) = this.items.get(ix)
+                    {
                         if !submenu.disabled {
                             this.open_submenu(
                                 ix,
@@ -1751,6 +1769,14 @@ impl ContextMenu {
                     .aria_label(label.clone())
                     .toggle_state(toggle_state)
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(ContextMenuItem::Submenu(submenu)) = this.items.get(ix)
+                            && !submenu.disabled
+                            && let Some(handler) = submenu.primary_handler.clone()
+                        {
+                            handler(window, cx);
+                            this.finish_confirm(window, cx);
+                            return;
+                        }
                         if matches!(
                             &this.submenu_state,
                             SubmenuState::Open(open_submenu) if open_submenu.item_index == ix
@@ -1797,13 +1823,31 @@ impl ContextMenu {
                                     })),
                             )
                             .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .size(IconSize::Small)
-                                    .color(if disabled {
-                                        Color::Disabled
-                                    } else {
-                                        Color::Muted
-                                    }),
+                                div()
+                                    .id(("submenu-chevron", ix))
+                                    .when(has_primary_action && !disabled, |chevron| {
+                                        chevron
+                                            .debug_selector(|| format!("MENU_SUBMENU-{label}"))
+                                            .px_1()
+                                            .rounded_sm()
+                                            .hover(|style| {
+                                                style.bg(cx.theme().colors().ghost_element_hover)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.select_index(ix, window, cx);
+                                                this.select_submenu_child(&SelectChild, window, cx);
+                                            }))
+                                    })
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .size(IconSize::Small)
+                                            .color(if disabled {
+                                                Color::Disabled
+                                            } else {
+                                                Color::Muted
+                                            }),
+                                    ),
                             )
                             .into_any_element(),
                     }),

@@ -17,7 +17,7 @@ use std::rc::Rc;
 use ui::prelude::*;
 use util::ResultExt;
 use util::path_list::PathList;
-use zed_actions::agents_sidebar::ToggleThreadSwitcher;
+use zed_actions::agents_sidebar::{TerminalThreadAgent, ToggleThreadSwitcher};
 
 use agent_settings::AgentSettings;
 use settings::SidebarDockPosition;
@@ -124,6 +124,12 @@ pub trait Sidebar: Focusable + Render + EventEmitter<SidebarEvent> + Sized {
     fn has_notifications(&self, cx: &App) -> bool;
     fn side(&self, _cx: &App) -> SidebarSide;
 
+    fn terminal_thread_agent(&self) -> Option<TerminalThreadAgent> {
+        None
+    }
+
+    fn set_terminal_thread_agent(&mut self, _agent: TerminalThreadAgent, _cx: &mut Context<Self>) {}
+
     fn is_threads_list_view_active(&self) -> bool {
         true
     }
@@ -177,6 +183,8 @@ pub trait SidebarHandle: 'static + Send + Sync {
     fn has_notifications(&self, cx: &App) -> bool;
     fn to_any(&self) -> AnyView;
     fn entity_id(&self) -> EntityId;
+    fn terminal_thread_agent(&self, cx: &App) -> Option<TerminalThreadAgent>;
+    fn set_terminal_thread_agent(&self, agent: TerminalThreadAgent, cx: &mut App);
     fn toggle_thread_switcher(&self, select_last: bool, window: &mut Window, cx: &mut App);
     fn cycle_project(&self, forward: bool, window: &mut Window, cx: &mut App);
     fn cycle_thread(&self, forward: bool, window: &mut Window, cx: &mut App);
@@ -235,6 +243,16 @@ impl<T: Sidebar> SidebarHandle for Entity<T> {
 
     fn entity_id(&self) -> EntityId {
         Entity::entity_id(self)
+    }
+
+    fn terminal_thread_agent(&self, cx: &App) -> Option<TerminalThreadAgent> {
+        self.read(cx).terminal_thread_agent()
+    }
+
+    fn set_terminal_thread_agent(&self, agent: TerminalThreadAgent, cx: &mut App) {
+        self.update(cx, |sidebar, cx| {
+            sidebar.set_terminal_thread_agent(agent, cx)
+        });
     }
 
     fn toggle_thread_switcher(&self, select_last: bool, window: &mut Window, cx: &mut App) {
