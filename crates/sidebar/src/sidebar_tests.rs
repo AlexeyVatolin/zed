@@ -76,7 +76,6 @@ fn init_test(cx: &mut TestAppContext) {
         ThreadMetadataStore::init_global(cx);
         TerminalThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 }
 
@@ -3389,7 +3388,6 @@ async fn init_test_project_with_agent_panel(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -3728,7 +3726,6 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -3812,7 +3809,6 @@ async fn test_agent_panel_terminal_shows_project_and_linked_worktree(cx: &mut Te
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -6998,7 +6994,6 @@ async fn test_confirm_on_historical_thread_in_new_project_group_opens_real_threa
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -8734,7 +8729,6 @@ async fn test_cmd_n_shows_new_thread_entry_in_absorbed_worktree(cx: &mut TestApp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -8868,7 +8862,6 @@ async fn test_only_actively_viewed_empty_draft_is_visible_in_sidebar(cx: &mut Te
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -9523,7 +9516,6 @@ async fn test_absorbed_worktree_running_thread_shows_live_status(cx: &mut TestAp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -9624,7 +9616,6 @@ async fn test_absorbed_worktree_completion_triggers_notification(cx: &mut TestAp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -10106,7 +10097,6 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -10764,7 +10754,6 @@ async fn test_archive_thread_uses_next_threads_own_workspace(cx: &mut TestAppCon
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -11769,7 +11758,6 @@ async fn test_linked_worktree_threads_not_duplicated_across_groups(cx: &mut Test
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
     let fs = FakeFs::new(cx.executor());
 
@@ -12414,7 +12402,6 @@ async fn test_archive_thread_active_entry_management(cx: &mut TestAppContext) {
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12589,7 +12576,6 @@ async fn test_unarchive_first_thread_in_group_does_not_create_spurious_draft(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12685,7 +12671,6 @@ async fn test_unarchive_into_new_workspace_does_not_create_duplicate_real_thread
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12829,7 +12814,6 @@ async fn test_unarchive_into_existing_workspace_replaces_draft(cx: &mut TestAppC
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -12900,7 +12884,6 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13090,7 +13073,6 @@ async fn test_removing_project_preserves_replacement_active_thread(cx: &mut Test
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
     let filesystem = FakeFs::new(cx.executor());
     filesystem
@@ -13143,7 +13125,6 @@ async fn test_removing_project_releases_active_thread_workspace(cx: &mut TestApp
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
     let filesystem = FakeFs::new(cx.executor());
     filesystem
@@ -13201,7 +13182,6 @@ async fn test_unarchive_after_removing_parent_project_group_restores_real_thread
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13341,7 +13321,6 @@ async fn test_unarchive_does_not_create_duplicate_real_thread_metadata(cx: &mut 
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13445,7 +13424,6 @@ async fn test_switch_to_workspace_with_archived_thread_shows_no_active_entry(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13594,7 +13572,6 @@ async fn test_archive_last_thread_on_linked_worktree_does_not_create_new_thread_
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13766,7 +13743,6 @@ async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_leaves_gro
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -13889,7 +13865,6 @@ async fn test_unarchive_linked_worktree_thread_into_project_group_shows_only_res
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -14068,7 +14043,6 @@ async fn test_archive_thread_on_linked_worktree_selects_sibling_thread(cx: &mut 
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -14296,7 +14270,6 @@ async fn init_multi_project_test(
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
     let fs = FakeFs::new(cx.executor());
     for path in paths {
@@ -14582,7 +14555,6 @@ async fn test_linked_worktree_workspace_reachable_after_adding_unrelated_project
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
 
         cx.observe_new(
             |workspace: &mut Workspace,
@@ -15499,7 +15471,6 @@ async fn test_worktree_add_only_regroups_threads_for_changed_workspace(cx: &mut 
         ThreadStore::init_global(cx);
         ThreadMetadataStore::init_global(cx);
         language_model::LanguageModelRegistry::test(cx);
-        prompt_store::init(cx);
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -16628,7 +16599,6 @@ mod property_test {
             ThreadStore::init_global(cx);
             ThreadMetadataStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
-            prompt_store::init(cx);
 
             // Auto-add an AgentPanel to every workspace so that implicitly
             // created workspaces (e.g. from thread activation) also have one.
