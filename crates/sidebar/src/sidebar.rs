@@ -4148,13 +4148,12 @@ impl Sidebar {
         let metadata = metadata.clone();
         let mut async_window_cx = window.to_async(cx);
         cx.spawn(async move |_cx| {
-            let panel = AgentPanel::load(workspace.clone(), async_window_cx.clone()).await?;
+            AgentPanel::load_into_workspace(workspace.clone(), async_window_cx.clone()).await?;
 
             workspace.update_in(&mut async_window_cx, |workspace, window, cx| {
-                let panel = workspace.panel::<AgentPanel>(cx).unwrap_or_else(|| {
-                    workspace.add_panel(panel.clone(), window, cx);
-                    panel.clone()
-                });
+                let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+                    return;
+                };
                 load_thread(panel, &metadata, focus, window, cx);
                 if focus {
                     workspace.focus_panel::<AgentPanel>(window, cx);
@@ -5040,13 +5039,12 @@ impl Sidebar {
         let metadata = metadata.clone();
         let mut async_window_cx = window.to_async(cx);
         cx.spawn(async move |_cx| {
-            let panel = AgentPanel::load(workspace.clone(), async_window_cx.clone()).await?;
+            AgentPanel::load_into_workspace(workspace.clone(), async_window_cx.clone()).await?;
 
             workspace.update_in(&mut async_window_cx, |workspace, window, cx| {
-                let panel = workspace.panel::<AgentPanel>(cx).unwrap_or_else(|| {
-                    workspace.add_panel(panel.clone(), window, cx);
-                    panel.clone()
-                });
+                let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+                    return;
+                };
                 restore_terminal(panel, &metadata, focus, Some(workspace), window, cx);
                 if focus {
                     workspace.focus_panel::<AgentPanel>(window, cx);

@@ -1245,6 +1245,11 @@ impl BaseView {
     }
 }
 
+struct PendingTerminalSpawn {
+    focus: bool,
+    _task: Task<()>,
+}
+
 pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
@@ -1263,6 +1268,7 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
+    terminal_spawns: HashMap<TerminalId, PendingTerminalSpawn>,
     herdr_install_in_progress: bool,
     #[cfg(any(test, feature = "test-support"))]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
@@ -1379,7 +1385,22 @@ impl AgentPanel {
 
     pub fn load(
         workspace: WeakEntity<Workspace>,
+        cx: AsyncWindowContext,
+    ) -> Task<Result<Entity<Self>>> {
+        Self::load_panel(workspace, cx, false)
+    }
+
+    pub fn load_into_workspace(
+        workspace: WeakEntity<Workspace>,
+        cx: AsyncWindowContext,
+    ) -> Task<Result<Entity<Self>>> {
+        Self::load_panel(workspace, cx, true)
+    }
+
+    fn load_panel(
+        workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
+        install: bool,
     ) -> Task<Result<Entity<Self>>> {
         let kvp = cx.update(|_window, cx| KeyValueStore::global(cx)).ok();
         cx.spawn(async move |cx| {
@@ -1506,7 +1527,17 @@ impl AgentPanel {
                 None
             };
 
-            let panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                if install {
+                    if let Some(panel) = workspace.panel::<Self>(cx) {
+                        return Ok(panel);
+                    }
+                    anyhow::ensure!(
+                        !project::DisableAiSettings::get_global(cx).disable_ai,
+                        "AI is disabled"
+                    );
+                }
+
                 let panel = cx.new(|cx| Self::new(workspace, window, cx));
 
                 panel.update(cx, |panel, cx| {
@@ -1589,10 +1620,13 @@ impl AgentPanel {
                     cx.notify();
                 });
 
-                panel
-            })?;
-
-            Ok(panel)
+                // Register the panel in this update. A concurrent loader must reuse it
+                // before it can start restoring another view of the same terminal.
+                if install {
+                    workspace.add_panel(panel.clone(), window, cx);
+                }
+                Ok(panel)
+            })?
         })
     }
 
@@ -1705,6 +1739,7 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
+            terminal_spawns: HashMap::default(),
             herdr_install_in_progress: false,
             #[cfg(any(test, feature = "test-support"))]
             test_terminal_spawn_gate: None,
@@ -2211,7 +2246,6 @@ impl AgentPanel {
             None,
             None,
             true,
-            true,
             launch_command,
             source,
             window,
@@ -2275,7 +2309,6 @@ impl AgentPanel {
                 None,
                 None,
                 None,
-                true,
                 focus,
                 None,
                 source,
@@ -2455,7 +2488,6 @@ impl AgentPanel {
                             None,
                             Some(name.into()),
                             None,
-                            true,
                             focus,
                             None,
                             source,
@@ -2562,7 +2594,6 @@ impl AgentPanel {
         custom_title: Option<SharedString>,
         initial_title: Option<SharedString>,
         created_at: Option<DateTime<Utc>>,
-        select: bool,
         focus: bool,
         launch_command: Option<String>,
         source: AgentThreadSource,
@@ -2614,25 +2645,32 @@ impl AgentPanel {
         let workspace_id = self.workspace_id;
         let project = self.project.downgrade();
 
-        cx.spawn_in(window, async move |this, cx| {
-            let terminal = match terminal_task.await {
-                Ok(terminal) => terminal,
-                Err(error) => {
-                    log::error!("failed to spawn agent panel terminal: {error:#}");
-                    workspace
-                        .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                        .log_err();
-                    this.update(cx, |this, cx| {
-                        if this.pending_terminal_spawn == Some(terminal_id) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = terminal_task.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(PendingTerminalSpawn { focus, .. }) =
+                    this.terminal_spawns.remove(&terminal_id)
+                else {
+                    return;
+                };
+                let select = this.pending_terminal_spawn == Some(terminal_id);
+                let terminal = match result {
+                    Ok(terminal) => terminal,
+                    Err(error) => {
+                        log::error!(
+                            "failed to open agent terminal {}: {error:#}",
+                            terminal_id.to_key_string()
+                        );
+                        workspace
+                            .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                            .log_err();
+                        if select {
                             this.pending_terminal_spawn = None;
                             cx.notify();
                         }
-                    })
-                    .log_err();
-                    return anyhow::Ok(());
-                }
-            };
-            this.update_in(cx, |this, window, cx| {
+                        return;
+                    }
+                };
                 let terminal_for_init_command = terminal.clone();
                 let terminal_view = cx.new(|cx| {
                     let mut view =
@@ -2659,10 +2697,11 @@ impl AgentPanel {
                 if is_herdr {
                     this.poll_herdr_session(terminal_id, window, cx);
                 }
-            })?;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+            })
+            .log_err();
+        });
+        self.terminal_spawns
+            .insert(terminal_id, PendingTerminalSpawn { focus, _task: task });
     }
 
     fn create_terminal_shell(
@@ -3109,6 +3148,7 @@ impl AgentPanel {
         if self.pending_terminal_spawn == Some(terminal_id) {
             self.pending_terminal_spawn = None;
         }
+        self.terminal_spawns.remove(&terminal_id);
         self.dismiss_terminal_notifications(terminal_id, cx);
         let removed_terminal = self.terminals.remove(&terminal_id).is_some();
         if let Some(store) = TerminalThreadMetadataStore::try_global(cx) {
@@ -3256,6 +3296,11 @@ impl AgentPanel {
             self.activate_terminal(metadata.terminal_id, focus, window, cx);
             return;
         }
+        if let Some(pending) = self.terminal_spawns.get_mut(&metadata.terminal_id) {
+            pending.focus |= focus;
+            self.pending_terminal_spawn = Some(metadata.terminal_id);
+            return;
+        }
 
         if !self.supports_terminal(cx) {
             return;
@@ -3281,7 +3326,6 @@ impl AgentPanel {
             metadata.custom_title.clone(),
             initial_title,
             Some(metadata.created_at),
-            true,
             focus,
             None,
             source,
@@ -5097,6 +5141,13 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .pending_terminal_spawn
+            .is_some_and(|terminal_id| self.terminal_spawns.contains_key(&terminal_id))
+        {
+            self.pending_terminal_spawn = None;
+        }
+
         let old_view = std::mem::replace(&mut self.base_view, new_view);
         self.retain_running_thread(old_view, cx);
 
@@ -8725,6 +8776,93 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_concurrent_agent_panel_loads_reuse_the_installed_panel(cx: &mut TestAppContext) {
+        let (uninstalled_panel, mut cx) = setup_panel(cx).await;
+        let workspace = uninstalled_panel.read_with(&cx, |panel, _| panel.workspace.clone());
+        let window_cx = cx.update(|window, cx| window.to_async(cx));
+        let first_load = AgentPanel::load_into_workspace(workspace.clone(), window_cx.clone());
+        let second_load = AgentPanel::load_into_workspace(workspace.clone(), window_cx);
+
+        let (first, second) = futures::join!(first_load, second_load);
+        let panel = first.expect("first load should install a panel");
+        assert!(panel == second.expect("second load should reuse the installed panel"));
+        assert!(
+            workspace
+                .read_with(&cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
+                .expect("workspace should still be open")
+                == Some(panel)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_switching_back_to_a_terminal_during_restore_reuses_the_pending_spawn(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| TerminalThreadMetadataStore::init_global(cx));
+        let metadata = |title: &str| TerminalThreadMetadata {
+            terminal_id: TerminalId::new(),
+            pty_session_id: Some(uuid::Uuid::new_v4()),
+            title: title.to_owned().into(),
+            custom_title: None,
+            created_at: Utc::now(),
+            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+                "/project",
+            )])),
+            remote_connection: None,
+            working_directory: None,
+            herdr_session: None,
+            agent_session: None,
+        };
+        let first = metadata("First chat");
+        let second = metadata("Second chat");
+        let first_id = first.terminal_id;
+        let second_id = second.terminal_id;
+
+        let (first_release, second_release) = panel.update_in(&mut cx, |panel, window, cx| {
+            let first_release = panel.gate_test_terminal_spawn();
+            panel.restore_terminal(
+                first.clone(),
+                false,
+                AgentThreadSource::AgentPanel,
+                None,
+                window,
+                cx,
+            );
+            let second_release = panel.gate_test_terminal_spawn();
+            panel.restore_terminal(second, true, AgentThreadSource::Sidebar, None, window, cx);
+
+            let unexpected_spawn = panel.gate_test_terminal_spawn();
+            panel.restore_terminal(first, true, AgentThreadSource::Sidebar, None, window, cx);
+            assert!(panel.test_terminal_spawn_gate.take().is_some());
+            drop(unexpected_spawn);
+            assert_eq!(panel.terminal_spawns.len(), 2);
+            assert!(panel.terminal_spawns[&first_id].focus);
+
+            (first_release, second_release)
+        });
+
+        first_release
+            .send(())
+            .expect("first restore should still be pending");
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(&cx, |panel, _| panel.active_terminal_id()),
+            Some(first_id)
+        );
+
+        second_release
+            .send(())
+            .expect("second restore should still be pending");
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.has_terminal(first_id) && panel.has_terminal(second_id));
+            assert!(panel.terminal_spawns.is_empty());
+            assert_eq!(panel.active_terminal_id(), Some(first_id));
+        });
+    }
+
+    #[gpui::test]
     async fn test_new_terminal_with_agent_runs_selected_agent(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.update(|_, cx| {
@@ -9095,7 +9233,6 @@ mod tests {
                 None,
                 None,
                 None,
-                true,
                 true,
                 launch_command,
                 AgentThreadSource::AgentPanel,
