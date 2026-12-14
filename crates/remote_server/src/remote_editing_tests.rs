@@ -524,7 +524,6 @@ async fn test_remote_telemetry_event_forwarding(
 
     cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
     server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
-    init_logger();
 
     let (opts, server_session, _) = RemoteClient::fake_server(cx, server_cx);
     let http_client = Arc::new(BlockedHttpClient);
@@ -8642,7 +8641,6 @@ async fn init_test_with_connection_config(
     server_cx.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
-    init_logger();
 
     let (opts, ssh_server_client, _) = RemoteClient::fake_server(cx, server_cx);
     cx.update(|cx| configure(&opts, cx));
@@ -8677,6 +8675,7 @@ async fn init_test_with_connection_config(
     (project, headless)
 }
 
+#[ctor::ctor(unsafe)]
 fn init_logger() {
     zlog::init_test();
 }

@@ -205,7 +205,7 @@ jobs:
       - name: Check application
         run: cargo check --locked -p zed
       - name: Test animations
-        run: cargo test --locked -p gpui --lib elements::animation::tests
+        run: cargo test --manifest-path vendor/gpui/Cargo.toml --locked -p gpui --lib elements::animation::tests
       - name: Test spinners
         run: cargo test --locked -p ui --lib spinner_label::tests
       - name: Test updater
