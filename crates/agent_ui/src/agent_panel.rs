@@ -1933,6 +1933,22 @@ impl AgentPanel {
             .unwrap_or(false)
     }
 
+    pub(crate) fn is_visible_in_active_window(
+        workspace: &Entity<Workspace>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if !window.is_window_active() {
+            return false;
+        }
+        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten()
+            && multi_workspace.read(cx).workspace() != workspace
+        {
+            return false;
+        }
+        Self::is_visible(workspace, cx)
+    }
+
     /// Clear the active view, retaining any running thread in the background.
     pub fn clear_base_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let old_view = std::mem::replace(&mut self.base_view, BaseView::Uninitialized);
@@ -3508,18 +3524,15 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_terminal(terminal_id) || self.active_terminal_visible(terminal_id, window, cx)
-        {
+        let visible = self.active_terminal_visible(terminal_id, window, cx);
+        if !self.has_terminal(terminal_id) || visible {
             return;
         }
         if Self::set_terminal_unread(terminal_id, true, cx) {
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
             #[cfg(feature = "audio")]
-            self.play_terminal_notification_sound(
-                self.terminal_status_visible(terminal_id, window, cx),
-                cx,
-            );
+            self.play_terminal_notification_sound(visible, cx);
             self.show_terminal_notification(terminal_id, window, cx);
         }
     }
@@ -3543,9 +3556,6 @@ impl AgentPanel {
             return;
         }
         let title = terminal.title(cx);
-        if self.terminal_status_visible(terminal_id, window, cx) {
-            return;
-        }
         let settings = AgentSettings::get_global(cx);
         if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never {
             window.request_attention();
@@ -3685,52 +3695,12 @@ impl AgentPanel {
     }
 
     fn active_terminal_visible(&self, terminal_id: TerminalId, window: &Window, cx: &App) -> bool {
-        if !window.is_window_active() {
-            return false;
-        }
-        if !self.terminal_surface_visible(terminal_id) {
-            return false;
-        }
-        let Some(workspace) = self.workspace.upgrade() else {
-            return false;
-        };
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
-            let multi_workspace = multi_workspace.read(cx);
-            if multi_workspace.workspace() != &workspace {
-                return false;
-            }
-        }
-        AgentPanel::is_visible(&workspace, cx)
-    }
-
-    fn terminal_surface_visible(&self, terminal_id: TerminalId) -> bool {
         self.active_terminal_id() == Some(terminal_id)
             && matches!(self.visible_surface(), VisibleSurface::Terminal(_))
-    }
-
-    fn terminal_status_visible(&self, terminal_id: TerminalId, window: &Window, cx: &App) -> bool {
-        if !window.is_window_active() {
-            return false;
-        }
-
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
-            let multi_workspace = multi_workspace.read(cx);
-            if multi_workspace.sidebar_open() && multi_workspace.is_threads_list_view_active(cx) {
-                return true;
-            }
-
-            let Some(workspace) = self.workspace.upgrade() else {
-                return false;
-            };
-
-            return multi_workspace.workspace() == &workspace
-                && self.terminal_surface_visible(terminal_id)
-                && AgentPanel::is_visible(&workspace, cx);
-        }
-
-        self.workspace.upgrade().is_some_and(|workspace| {
-            self.terminal_surface_visible(terminal_id) && AgentPanel::is_visible(&workspace, cx)
-        })
+            && self
+                .workspace
+                .upgrade()
+                .is_some_and(|workspace| Self::is_visible_in_active_window(&workspace, window, cx))
     }
 
     fn dismiss_terminal_notification_if_visible(
@@ -3739,12 +3709,10 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.terminal_status_visible(terminal_id, window, cx) {
+        if !self.active_terminal_visible(terminal_id, window, cx) {
             return;
         }
-        if self.active_terminal_visible(terminal_id, window, cx)
-            && Self::set_terminal_unread(terminal_id, false, cx)
-        {
+        if Self::set_terminal_unread(terminal_id, false, cx) {
             cx.emit(AgentPanelEvent::EntryChanged);
             cx.notify();
         }
@@ -12650,7 +12618,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_terminal_bell_marks_without_popup_when_sidebar_open(cx: &mut TestAppContext) {
+    async fn test_background_terminal_bell_notifies_with_threads_list_open(
+        cx: &mut TestAppContext,
+    ) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
         let first_terminal_id = panel
             .update_in(&mut cx, |panel, window, cx| {
@@ -12679,6 +12649,12 @@ mod tests {
         cx.run_until_parked();
 
         panel.update(&mut cx, |panel, cx| {
+            panel.emit_test_terminal_bell(second_terminal_id, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
+
+        panel.update(&mut cx, |panel, cx| {
             panel.emit_test_terminal_bell(first_terminal_id, cx);
         });
         cx.run_until_parked();
@@ -12691,7 +12667,7 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(first_terminal.has_notification);
         });
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
     }
 
     #[gpui::test]
@@ -12743,7 +12719,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_terminal_notification_dismissed_when_sidebar_opens(cx: &mut TestAppContext) {
+    async fn test_terminal_notification_remains_when_threads_list_opens(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
         let first_terminal_id = panel
             .update_in(&mut cx, |panel, window, cx| {
@@ -12789,6 +12765,12 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(first_terminal.has_notification);
         });
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.activate_terminal(first_terminal_id, true, window, cx);
+        });
+        cx.run_until_parked();
         assert!(cx.delivered_system_notifications().is_empty());
     }
 

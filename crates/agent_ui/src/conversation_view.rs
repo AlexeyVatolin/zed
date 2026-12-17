@@ -3547,19 +3547,12 @@ impl ConversationView {
         }
     }
 
-    fn is_visible(&self, multi_workspace: &Entity<MultiWorkspace>, cx: &Context<Self>) -> bool {
+    fn agent_status_visible(&self, window: &Window, cx: &Context<Self>) -> bool {
         let Some(workspace) = self.workspace.upgrade() else {
             return false;
         };
 
-        let multi_workspace = multi_workspace.read(cx);
-        multi_workspace.sidebar_open() && multi_workspace.is_threads_list_view_active(cx)
-            || multi_workspace.workspace() == &workspace
-                && self.is_visible_in_agent_panel(&workspace, cx)
-    }
-
-    fn is_visible_in_agent_panel(&self, workspace: &Entity<Workspace>, cx: &Context<Self>) -> bool {
-        AgentPanel::is_visible(workspace, cx)
+        AgentPanel::is_visible_in_active_window(&workspace, window, cx)
             && workspace
                 .read(cx)
                 .panel::<AgentPanel>(cx)
@@ -3572,30 +3565,9 @@ impl ConversationView {
                 })
     }
 
-    fn agent_status_visible(&self, window: &Window, cx: &Context<Self>) -> bool {
-        if !window.is_window_active() {
-            return false;
-        }
-
-        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
-            self.is_visible(&multi_workspace, cx)
-        } else {
-            self.workspace
-                .upgrade()
-                .is_some_and(|workspace| self.is_visible_in_agent_panel(&workspace, cx))
-        }
-    }
-
     #[cfg(feature = "audio")]
     fn play_notification_sound(&self, window: &Window, cx: &mut Context<Self>) {
-        let visible = window.is_window_active()
-            && if let Some(mw) = window.root::<MultiWorkspace>().flatten() {
-                self.is_visible(&mw, cx)
-            } else {
-                self.workspace
-                    .upgrade()
-                    .is_some_and(|workspace| self.is_visible_in_agent_panel(&workspace, cx))
-            };
+        let visible = self.agent_status_visible(window, cx);
         let settings = AgentSettings::get_global(cx);
         if settings.play_sound_when_agent_done.should_play(visible) {
             Audio::play_sound(Sound::AgentDone, cx);
@@ -3608,17 +3580,11 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.notification_tag.is_some() {
+        if self.notification_tag.is_some() || self.agent_status_visible(window, cx) {
             return;
         }
 
         let settings = AgentSettings::get_global(cx);
-
-        let should_notify = !self.agent_status_visible(window, cx);
-
-        if !should_notify {
-            return;
-        }
 
         let Some(root_thread) = self.root_thread_view() else {
             return;
@@ -4431,7 +4397,7 @@ pub(crate) mod tests {
 
     use crate::agent_panel;
     use crate::completion_provider::AgentContextSource;
-    use crate::test_support::register_test_sidebar;
+    use crate::test_support::{self, register_test_sidebar};
     use crate::thread_metadata_store::ThreadMetadataStore;
 
     use super::*;
@@ -10182,7 +10148,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_no_notification_when_sidebar_open_but_different_thread_focused(
+    async fn test_only_background_conversation_notifies_with_threads_list_open(
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
@@ -10207,7 +10173,6 @@ pub(crate) mod tests {
         let cx = &mut VisualTestContext::from_window(multi_workspace_handle.into(), cx);
         register_test_sidebar(true, cx);
 
-        // Open the sidebar so that sidebar_open() returns true.
         multi_workspace_handle
             .update(cx, |mw, _window, cx| {
                 mw.open_sidebar(cx);
@@ -10223,48 +10188,43 @@ pub(crate) mod tests {
             "Sidebar should be open"
         );
 
-        // Create a conversation view that is NOT the active one in the panel.
-        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
-        let connection_store =
-            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
-
-        let conversation_view = cx.update(|window, cx| {
-            cx.new(|cx| {
-                ConversationView::new(
-                    Rc::new(StubAgentServer::default_response()),
-                    connection_store,
-                    Agent::Custom { id: "Test".into() },
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    workspace.downgrade(),
-                    project.clone(),
-                    Some(thread_store),
-                    AgentThreadSource::AgentPanel,
-                    window,
-                    cx,
-                )
-            })
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| crate::AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<crate::AgentPanel>(window, cx);
+            panel
         });
-
         cx.run_until_parked();
 
-        let message_editor = message_editor(&conversation_view, cx);
-        message_editor.update_in(cx, |editor, window, cx| {
-            editor.set_text("Hello", window, cx);
-        });
-
-        active_thread(&conversation_view, cx)
-            .update_in(cx, |view, window, cx| view.send(window, cx));
-
+        let connection = StubAgentConnection::new();
+        test_support::open_thread_with_connection(&panel, connection.clone(), cx);
+        let session_id = test_support::active_session_id(&panel, cx);
+        let thread_id = test_support::active_thread_id(&panel, cx);
+        test_support::send_message(&panel, cx);
+        connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
 
-        assert!(
-            cx.delivered_system_notifications().is_empty(),
-            "Expected no notification when the sidebar is open, even if focused on another thread"
-        );
+        test_support::send_message(&panel, cx);
+        test_support::open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+        connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.load_agent_thread(
+                panel.selected_agent(cx),
+                thread_id,
+                None,
+                None,
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -10339,7 +10299,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_notification_dismissed_when_sidebar_opens(cx: &mut TestAppContext) {
+    async fn test_notification_remains_when_threads_list_opens(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -10415,8 +10375,8 @@ pub(crate) mod tests {
 
         assert_eq!(
             cx.delivered_system_notifications().len(),
-            0,
-            "Notification should auto-dismiss when the sidebar opens and makes the thread visible"
+            1,
+            "Opening the threads list should keep the background notification"
         );
     }
 
