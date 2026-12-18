@@ -15,13 +15,18 @@ workspace = true
 path = "src/gpui_platform_macos.rs"
 doctest = false
 
+[[test]]
+name = "native"
+path = "tests/native/main.rs"
+harness = false
+
 [features]
 default = ["gpui/default"]
-bench-support = ["gpui/bench-support", "gpui_platform_apple/bench-support"]
-test-support = ["gpui/test-support", "gpui_platform_apple/test-support"]
-runtime_shaders = ["gpui_platform_apple/runtime_shaders"]
+bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_metal/bench-support"]
+test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_metal/test-support"]
+headless-renderer = ["gpui/headless-renderer", "gpui_renderer_metal/headless-renderer"]
+runtime_shaders = ["gpui_renderer_metal/runtime_shaders"]
 font-kit = ["gpui_platform_apple/font-kit"]
-screen-capture = ["gpui/screen-capture", "dep:objc2-core-media", "dep:objc2-screen-capture-kit"]
 
 [dependencies]
 gpui.workspace = true
@@ -39,17 +44,15 @@ dispatch2 = { workspace = true, features = ["block2", "objc2"] }
 foreign-types.workspace = true
 futures.workspace = true
 gpui_platform_apple.workspace = true
+gpui_renderer_metal.workspace = true
 gpui_util.workspace = true
-image.workspace = true
 itertools.workspace = true
 log.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["objc2-quartz-core", "objc2-uniform-type-identifiers"] }
 objc2-core-graphics = { workspace = true, features = ["CGColor", "objc2"] }
-objc2-core-media = { workspace = true, optional = true }
 objc2-core-video = { workspace = true, features = ["CVHostTime"] }
 objc2-foundation.workspace = true
-objc2-screen-capture-kit = { workspace = true, optional = true }
 objc2-uniform-type-identifiers.workspace = true
 objc2-user-notifications.workspace = true
 parking_lot.workspace = true
@@ -66,7 +69,10 @@ uuid.workspace = true
 # `cfg(test)`, so dev-dependencies enable those APIs only for test builds.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-gpui_platform_apple = { workspace = true, features = ["test-support"] }
+gpui_macros.workspace = true
+gpui_renderer_metal = { workspace = true, features = ["test-support"] }
+inventory.workspace = true
+libtest-mimic = "0.8.2"
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

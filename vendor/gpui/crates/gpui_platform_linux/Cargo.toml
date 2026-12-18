@@ -31,7 +31,8 @@ wayland = [
     "wayland-protocols-plasma",
     "wayland-protocols-wlr",
     "filedescriptor",
-    "xkbcommon/wayland",
+    "memmap2",
+    "xkbcommon",
     "open",
     "gpui/wayland",
     "uuid/v5",
@@ -46,11 +47,6 @@ x11 = [
     "xkbcommon/x11",
     "xim",
     "open",
-    "scap?/x11",
-]
-screen-capture = [
-    "gpui/screen-capture",
-    "scap",
 ]
 
 
@@ -69,7 +65,6 @@ libc.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
-strum.workspace = true
 url.workspace = true
 uuid.workspace = true
 
@@ -87,12 +82,10 @@ ashpd = { workspace = true, optional = true }
 open = { version = "5.2.0", optional = true }
 xkbcommon = { workspace = true, optional = true }
 
-# Screen capture
-scap = { workspace = true, optional = true }
-
 # Wayland
 calloop-wayland-source = { version = "0.4.1", optional = true }
 filedescriptor = { version = "0.8.2", optional = true }
+memmap2 = { version = "0.9.0", optional = true }
 wayland-backend = { version = "0.3.15", features = [
     "client_system",
     "dlopen",
@@ -133,6 +126,3 @@ xim = { git = "https://github.com/zed-industries/xim-rs.git", rev = "16f35a2c881
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 async-io.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
-
-[package.metadata.cargo-shear]
-ignored = ["scap"]

@@ -33,9 +33,11 @@ There are few hard-and-fast rules, but we typically don't merge:
 
 We welcome the use of LLMs for coding, but we hold a high bar for all contributions, and **we expect a human in the loop who genuinely understands the work an LLM produces** on their behalf.
 
-For that reason, we **don't accept contributions from autonomous agents**. Pull requests that appear to violate this may be closed without notice.
+**Agents may work on the code of your pull request.** An agent can write the PR description, open the pull request and push fixes until CI passes.
 
-**Don't rely on LLMs to write the whole thing for you when communicating with the maintainers** (meaning replies to comments, PR descriptions, and alike). The readers are humans, and we'd like to hear from you, not from a model (we have models at home).
+**Agents may not hold the conversation.** Reviewers are not there to relay messages to your model: don't paste review comments into an LLM and post its answers back. Answer reviewers yourself, and expect to explain why the change looks the way it does. Pull requests whose discussion appears to come from an agent may be closed without notice.
+
+**Don't rely on LLMs to write entire replies to maintainers.** The readers are humans, and we'd like to hear from you, not from a model (we have models at home). [Writing for maintainers](#writing-for-maintainers) lists the habits that make text read like a chat reply.
 
 If you're a non-native English speaker using an LLM to thoroughly edit or translate your messages to the maintainers, we'd encourage you to **put the machine translation in a quote block and include the original text in your native language after it**.
 
@@ -51,19 +53,45 @@ When preparing your PR:
 
 - **Review your own work**, including any AI-assisted code. Follow the [pull request template](./.github/pull_request_template.md) for testing details and the self-review checklist.
 - **For visual changes, attach screenshots or a video.** For non-visual improvements and changes, include benchmarks or other artifacts produced when testing.
-- **Add a release notes entry** to [`RELEASE_NOTES.md`](./RELEASE_NOTES.md) for any change an application using GPUI could notice: public API changes, behavior changes, observable bug fixes, and platform support. CI, tests, benchmarks, benchmark and test tooling (including `bench-support` and `test-support` APIs), examples, internal refactoring, and docs don't need one.
+- **Add a [release note fragment](./release_notes/README.md)** for any change an application using GPUI could notice: public API changes, behavior changes, observable bug fixes, and platform support. CI, tests, benchmarks, benchmark and test tooling (including `bench-support` and `test-support` APIs), examples, internal refactoring, and docs don't need one.
+- **[Document nontrivial migrations](./release_notes/README.md#documenting-migrations)** in the same fragment. Run `./script/release-notes check` to validate it.
 - **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
 - **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.
+
+Maintainers cutting a release should follow the [GPUI release runbook](./RELEASING.md).
 
 ### Pull request titles
 
 We squash-merge pull requests, so the PR title becomes the commit subject on `main`.
 
 - **When the change has a clear focus, prefix the title with the crate or directory it centers on**, spelled exactly like its directory: `gpui_platform_windows:`, `gpui_macros:`, `sum_tree:` for `crates/`, and `docs:` or `website:` for those directories.
-- **Use the primary crate even when supporting files change alongside it**, such as another crate it calls into, `Cargo.lock`, tests, examples, or `RELEASE_NOTES.md`. For example, `gpui_macros: Route Criterion through gpui's private re-exports` also touched `gpui`.
+- **Use the primary crate even when supporting files change alongside it**, such as another crate it calls into, `Cargo.lock`, tests, examples, or release notes. For example, `gpui_macros: Route Criterion through gpui's private re-exports` also touched `gpui`.
 - **Use `ci:`** for changes to `.github/`, including workflows, actions, and their scripts.
 - **Leave out the prefix when the change is cross-cutting** and has no single focus, such as a rename across many crates, a dependency bump, or root-level tooling. For example: `` Rename `ZED_` environment variables to `GPUI_` ``, `Drop dependency patches and document them as optional`.
 - **After the prefix, write an imperative, sentence-case description with no trailing period.** Put identifiers, types, and commands in backticks: `` gpui: Count app-level action handlers in `Window::is_action_available` ``.
+
+### Writing for maintainers
+
+Docs, PR descriptions, release notes, and replies to reviewers should read like a contributor explaining the change to a colleague who knows GPUI.
+
+- Start with the problem, then what the change does about it. Edge cases and design reasons come after.
+- One idea per sentence. Use active voice and the real names of types, functions, crates, and platforms.
+- State limits plainly: what doesn't work yet, and on which platform.
+
+Some habits make text vague or padded. Prefer the plain form:
+
+| Instead of | Write |
+| --- | --- |
+| an em dash joining two clauses | a full stop, a colon, or parentheses |
+| "seamless", "robust", "powerful", "simply" | what actually happens |
+| "not X, but Y" | Y |
+| a list of three added for rhythm | only the items that matter |
+| a bold label before every bullet | plain bullets, or a table |
+| an "Overview" heading or a closing summary | a heading that names the topic, and an end when the content ends |
+
+Read your text aloud before posting it. If it sounds like marketing copy or a chat reply, rewrite it.
+
+Adapted from [kache's contributing guide](https://github.com/kunobi-ninja/kache/blob/main/.github/CONTRIBUTING.md#writing-docs).
 
 **Opening a PR does not guarantee a merge.** We may decline a change that doesn't fit GPUI's direction or quality standards, even after you've put work into it. Confirming interest early and following this guide give your PR the best chance.
 
