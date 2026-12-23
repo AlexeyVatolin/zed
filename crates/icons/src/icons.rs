@@ -175,7 +175,6 @@ pub enum IconName {
     Herdr,
     HistoryRerun,
     Image,
-    Inception,
     Info,
     Json,
     Keyboard,
