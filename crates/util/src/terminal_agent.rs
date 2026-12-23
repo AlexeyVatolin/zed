@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[cfg(unix)]
+mod codex;
+#[cfg(unix)]
+pub use codex::CodexReports;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalAgent {
@@ -53,6 +58,7 @@ impl TerminalAgentSession {
                     Err(_) => return self.agent.program().to_owned(),
                 },
             ),
+            None if self.agent == TerminalAgent::Codex => "codex resume".into(),
             None => self.agent.program().to_owned(),
         }
     }
@@ -85,6 +91,7 @@ mod unix {
     };
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+    const REPORTS: &str = "ZED_TERMINAL_AGENT_OSC7577";
     const SOCKET: &str = "ZED_TERMINAL_AGENT_SOCKET";
     const HELPER: &str = "ZED_TERMINAL_AGENT_HELPER";
     const OWNER: &str = "ZED_TERMINAL_AGENT_OWNER";
@@ -93,12 +100,14 @@ mod unix {
     const HOOK: &str = "if [ -n \"$ZED_TERMINAL_AGENT_SOCKET\" ] && [ -x \"$ZED_TERMINAL_AGENT_HELPER\" ]; then \"$ZED_TERMINAL_AGENT_HELPER\" --terminal-agent-hook {agent}; fi";
     const MAX_EVENT_BYTES: u64 = 64 * 1024;
 
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     #[serde(tag = "event", rename_all = "snake_case")]
     enum Event {
         Started {
             launch: String,
             session: TerminalAgentSession,
+            #[serde(default)]
+            resume_token: Option<String>,
         },
         Session {
             launch: String,
@@ -113,12 +122,20 @@ mod unix {
     struct SessionState {
         launch: Option<String>,
         session: Option<TerminalAgentSession>,
+        codex: Option<codex::Registration>,
     }
 
     impl SessionState {
         fn apply(&mut self, event: Event) -> bool {
             match event {
-                Event::Started { launch, session } => {
+                Event::Started {
+                    launch,
+                    session,
+                    resume_token,
+                } => {
+                    self.codex = resume_token
+                        .filter(|_| session.agent == TerminalAgent::Codex)
+                        .map(codex::Registration::new);
                     self.launch = Some(launch);
                     self.session = Some(session);
                     true
@@ -127,7 +144,11 @@ mod unix {
                     let Some(session) = &mut self.session else {
                         return false;
                     };
-                    if !session.agent.accepts_session_ref(&session_id)
+                    if self
+                        .codex
+                        .as_ref()
+                        .is_some_and(|registration| registration.active())
+                        || !session.agent.accepts_session_ref(&session_id)
                         || session.session_id.as_ref() == Some(&session_id)
                     {
                         return false;
@@ -136,8 +157,7 @@ mod unix {
                     true
                 }
                 Event::Exited { launch } if self.launch.as_ref() == Some(&launch) => {
-                    self.launch = None;
-                    self.session = None;
+                    *self = Self::default();
                     true
                 }
                 _ => false,
@@ -149,6 +169,7 @@ mod unix {
         directory: tempfile::TempDir,
         listener: smol::Async<std::os::unix::net::UnixListener>,
         state: SessionState,
+        reports: Option<smol::channel::Receiver<codex::Report>>,
     }
 
     impl TerminalAgentIntegration {
@@ -191,6 +212,7 @@ fi
                 directory,
                 listener: smol::Async::new(listener)?,
                 state: SessionState::default(),
+                reports: None,
             })
         }
 
@@ -203,7 +225,7 @@ fi
             shell: &str,
             helper: &Path,
         ) -> Result<HashMap<String, String>> {
-            Ok(HashMap::from([
+            let mut environment = HashMap::from([
                 ("ZED_TERMINAL_AGENT_SHELL".into(), shell.into()),
                 (
                     SOCKET.into(),
@@ -218,12 +240,52 @@ fi
                     "ZED_TERMINAL_AGENT_SCRIPT".into(),
                     self.directory.path().to_string_lossy().into_owned(),
                 ),
-            ]))
+            ]);
+            if self.reports.is_some() {
+                environment.insert(REPORTS.into(), "1".into());
+            }
+            Ok(environment)
+        }
+
+        pub fn track_codex_reports(&mut self) -> CodexReports {
+            let (sender, receiver) = smol::channel::bounded(16);
+            self.reports = Some(receiver);
+            CodexReports::new(sender)
         }
 
         pub async fn next_session(&mut self) -> Result<Option<TerminalAgentSession>> {
             loop {
-                let (stream, _) = self.listener.accept().await?;
+                // Never cancel a partially read lifecycle event to handle PTY output.
+                enum Input {
+                    Connection(std::io::Result<smol::Async<UnixStream>>),
+                    Report(Option<codex::Report>),
+                }
+                let accept = async {
+                    Input::Connection(self.listener.accept().await.map(|(stream, _)| stream))
+                };
+                let input = match &self.reports {
+                    Some(reports) => {
+                        smol::future::or(accept, async { Input::Report(reports.recv().await.ok()) })
+                            .await
+                    }
+                    None => accept.await,
+                };
+                let stream = match input {
+                    Input::Connection(connection) => connection?,
+                    Input::Report(None) => {
+                        self.reports = None;
+                        continue;
+                    }
+                    Input::Report(Some(report)) => {
+                        if let Some(registration) = &mut self.state.codex
+                            && let Some(session) = &mut self.state.session
+                            && registration.apply(report, session)
+                        {
+                            return Ok(Some(session.clone()));
+                        }
+                        continue;
+                    }
+                };
                 let mut input = Vec::new();
                 // One slow or malformed hook must not block subsequent lifecycle events.
                 let mut stream = stream.take(MAX_EVENT_BYTES + 1);
@@ -358,13 +420,28 @@ fi
             session_id: herdr_session.or_else(|| explicit_session_id(agent, &arguments)),
             working_directory: std::env::current_dir()?,
         };
+        // Never expose the token to the shell or reuse the launch ID inherited
+        // by hooks. Only the Codex CLI and this terminal's listener need it.
+        let resume_token = (agent == TerminalAgent::Codex && std::env::var_os(REPORTS).is_some())
+            .then(|| {
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            });
         if let Err(error) = report(Event::Started {
             launch: launch.clone(),
+            resume_token: resume_token.clone(),
             session,
         }) {
             eprintln!("Zed session tracking: {error:#}");
         }
         let mut command = Command::new(executable);
+        command.env_remove(REPORTS);
+        if let Some(token) = resume_token {
+            command.env("OSC7577_TOKEN", token);
+        }
         if agent == TerminalAgent::Pi
             && !arguments.iter().any(|argument| {
                 matches!(
@@ -748,6 +825,7 @@ fi
                 };
                 assert!(state.apply(Event::Started {
                     launch: "new".into(),
+                    resume_token: None,
                     session: session.clone()
                 }));
                 for event in [
@@ -827,6 +905,7 @@ fi
                     &mut stream,
                     &Event::Started {
                         launch: uuid::Uuid::new_v4().to_string(),
+                        resume_token: None,
                         session: session.clone(),
                     },
                 )
@@ -875,7 +954,14 @@ mod tests {
                 format!("{} {flag} {session_id}", agent.program())
             );
             session.session_id = None;
-            assert_eq!(session.resume_command(), agent.program());
+            assert_eq!(
+                session.resume_command(),
+                if agent == TerminalAgent::Codex {
+                    "codex resume"
+                } else {
+                    agent.program()
+                }
+            );
         }
     }
 

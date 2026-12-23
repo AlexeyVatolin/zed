@@ -56,6 +56,9 @@ dirs.workspace = true
 log.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+base64.workspace = true
+sha2.workspace = true
+subtle = "2.6"
 sysinfo.workspace = true
 command-fds = "0.3.1"
 libc.workspace = true
