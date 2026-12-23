@@ -144,8 +144,9 @@ pub(crate) fn serve(id: Uuid) -> io::Result<()> {
     let mut journal = tempfile::tempfile_in(&directory)
         .map_err(|error| startup_error("create terminal history file", error))?;
     let reader_journal = journal.try_clone()?;
-    let integration = if let Some(helper) = &options.agent_integration {
-        let integration = TerminalAgentIntegration::new().map_err(io::Error::other)?;
+    let (integration, mut reports) = if let Some(helper) = &options.agent_integration {
+        let mut integration = TerminalAgentIntegration::new().map_err(io::Error::other)?;
+        let reports = integration.track_codex_reports();
         let environment = integration
             .environment_with_helper(
                 &options
@@ -161,9 +162,9 @@ pub(crate) fn serve(id: Uuid) -> io::Result<()> {
                 .into_iter()
                 .map(|(key, value)| (key.into(), value.into())),
         );
-        Some(integration)
+        (Some(integration), Some(reports))
     } else {
-        None
+        (None, None)
     };
     let initial_size = options.size;
     let checkpoint = options.agent_state_path.take();
@@ -258,6 +259,9 @@ pub(crate) fn serve(id: Uuid) -> io::Result<()> {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
+                    if let Some(reports) = &mut reports {
+                        reports.process(&buffer[..read], || foreground_process(&reader));
+                    }
                     if output_events
                         .send(Event::Output(buffer[..read].to_vec()))
                         .is_err()

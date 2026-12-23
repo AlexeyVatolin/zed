@@ -65,11 +65,23 @@ inactive outside Zed Terminal Threads. If Codex asks you to review new hooks,
 approve this hook through its normal hook review UI. Disabled hooks remain
 disabled.
 
-When the hook reports a conversation ID that belongs to this terminal, Zed uses
-`claude --resume ID` or `codex resume ID`. A shared Codex App Server cannot reliably
-associate its hook with the initiating terminal. If the conversation ID is
-unknown, Zed opens `codex` without a resume argument. Zed never selects the latest
-conversation from history.
+On macOS, Zed's persistent terminal host also listens for
+[OSC 7577 reports from Codex](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/app/terminal_resume.rs).
+The Codex CLI in each terminal can report its saved thread even when several
+terminals share one app server. Zed verifies the report for the current launch,
+keeps only the thread ID and uses the original launch directory. Switching to a
+new chat can clear the previous ID until Codex saves the new conversation.
+
+When Zed knows the conversation ID, it runs `claude --resume ID` or
+`codex resume ID`. A shared Codex server's hooks cannot reliably identify the
+terminal, so Zed ignores those reports. If Codex has no saved ID, including for
+older terminal threads, Zed opens the `codex resume` picker. Select the original
+chat there. Zed never guesses based on folder or recency.
+
+Codex controls when it sends a resume report. For example, a new chat without a
+saved turn, a nondefault `CODEX_HOME`, a remote connection or a CLI launch with
+configuration overrides may have no report. No change to the Codex title or
+daemon settings is required.
 
 Exiting the CLI returns the thread to an ordinary shell. Shell threads continue
 to restore as shells. Starting an agent by an absolute executable path or bypassing
