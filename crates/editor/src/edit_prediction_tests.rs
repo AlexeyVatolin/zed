@@ -35,7 +35,6 @@ use crate::{
         editor_test_context::EditorTestContext,
     },
 };
-use rpc::proto::PeerId;
 use workspace::CollaboratorId;
 
 struct EditorWithRightOccluders {
@@ -555,7 +554,7 @@ async fn test_edit_prediction_refresh_suppressed_while_following(cx: &mut gpui::
     });
 
     cx.update_editor(|editor, window, cx| {
-        editor.leader_id = Some(CollaboratorId::PeerId(PeerId::default()));
+        editor.leader_id = Some(CollaboratorId::Agent);
         editor.refresh_edit_prediction(
             false,
             false,

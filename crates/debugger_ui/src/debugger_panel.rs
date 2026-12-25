@@ -28,7 +28,6 @@ use language::Buffer;
 use project::debugger::session::{Session, SessionQuirks, SessionState, SessionStateEvent};
 use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
 use project::{Project, debugger::session::ThreadStatus};
-use rpc::proto::{self};
 use settings::Settings;
 use std::sync::Arc;
 use task::{DebugScenario, SharedTaskContext};
@@ -1537,10 +1536,6 @@ impl Panel for DebugPanel {
             DockPosition::Left | DockPosition::Right => settings.default_width,
             DockPosition::Bottom => settings.default_height,
         }
-    }
-
-    fn remote_id() -> Option<proto::PanelId> {
-        Some(proto::PanelId::DebugPanel)
     }
 
     fn icon(&self, _window: &Window, cx: &App) -> Option<IconName> {

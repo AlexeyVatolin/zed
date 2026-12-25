@@ -67,8 +67,6 @@ enable = false
 "/configuring-zed.html" = "/docs/reference/all-settings.html"
 
 # Collaboration
-"/channels.html" = "/docs/collaboration/channels.html"
-"/collaboration.html" = "/docs/collaboration/overview.html"
 
 # Community
 "/community/feedback.html" = "/community-links"

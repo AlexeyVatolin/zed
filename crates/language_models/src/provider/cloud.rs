@@ -872,7 +872,6 @@ mod tests {
                     cloud_api_types::OrganizationConfiguration {
                         is_zed_model_provider_enabled: true,
                         is_agent_thread_feedback_enabled: true,
-                        is_collaboration_enabled: true,
                         edit_prediction: cloud_api_types::OrganizationEditPredictionConfiguration {
                             is_enabled: true,
                             is_feedback_enabled: true,

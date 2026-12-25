@@ -700,10 +700,10 @@ impl Peer {
                     tracing::trace!(%connection_id, message_id, "incoming message: received");
                     proto::build_typed_envelope(connection_id.into(), received_at, incoming)
                         .or_else(|| {
-                            tracing::error!(
+                            tracing::debug!(
                                 %connection_id,
                                 message_id,
-                                "unable to construct a typed envelope"
+                                "skipping unknown message from peer"
                             );
                             None
                         })

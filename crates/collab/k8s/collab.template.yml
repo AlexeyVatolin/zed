@@ -97,21 +97,6 @@ spec:
                 secretKeyRef:
                   name: zed-cloud
                   key: internal-api-key
-            - name: LIVEKIT_SERVER
-              valueFrom:
-                secretKeyRef:
-                  name: livekit
-                  key: server
-            - name: LIVEKIT_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: livekit
-                  key: key
-            - name: LIVEKIT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: livekit
-                  key: secret
             - name: BLOB_STORE_ACCESS_KEY
               valueFrom:
                 secretKeyRef:

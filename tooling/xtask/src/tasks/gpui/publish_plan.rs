@@ -244,7 +244,6 @@ mod tests {
             ("calloop", "zed-calloop"),
             ("wasm_thread", "zed-wasm_thread"),
             ("zed-font-kit", "zed-font-kit"),
-            ("zed-scap", "zed-scap"),
         ] {
             let package = repository.publish_info(original);
             assert_eq!(package.original_name, original);

@@ -1,6 +1,5 @@
 #![cfg(test)]
 
-use client::proto;
 use collections::HashSet;
 use editor::Editor;
 use fs::{FakeFs, Fs};
@@ -633,16 +632,9 @@ async fn undo_redo_unavailable_for_read_only_collab_guest(cx: &mut gpui::TestApp
         assert!(window.is_action_available_in(&crate::Redo, &focus_handle, cx));
     });
 
-    // In order to simulate a read-only project, we mark it both as a collab
-    // session as well as being a guest, which only has read access.
-    // This is currently a bit redundant, seeing as these actions are already
-    // disabled in collab either way. However, we'll want to enable undo/redo in
-    // collab in the future and this test will ensure that, at that point, we
-    // continue to not allow undo/redo in read-only projects.
     cx.panel.update(&mut cx.cx, |panel, cx| {
-        panel.project.update(cx, |project, cx| {
-            project.mark_as_collab_for_testing();
-            project.set_role(proto::ChannelRole::Guest, cx);
+        panel.project.update(cx, |project, _| {
+            project.mark_as_guest_for_testing(language::Capability::ReadOnly);
         });
 
         assert!(panel.project.read(cx).is_read_only(cx));

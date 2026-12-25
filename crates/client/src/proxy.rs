@@ -1,4 +1,4 @@
-//! Proxied connections for the collaboration WebSocket.
+//! Proxied connections for the Zed server WebSocket.
 //!
 //! Proxy URLs come from settings or the environment (see
 //! `ProxySettings::proxy_url`); this module dials the proxy, wraps the

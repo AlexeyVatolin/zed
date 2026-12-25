@@ -34,20 +34,15 @@ aws-sdk-kinesis = { workspace = true, features = ["default-https-client", "rt-to
 aws-sdk-s3 = { workspace = true, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 axum = { version = "0.6", features = ["json", "headers", "ws"] }
 chrono.workspace = true
-clock.workspace = true
 cloud_api_types.workspace = true
 collections.workspace = true
-dashmap.workspace = true
 envy = "0.4.2"
 futures.workspace = true
 gpui.workspace = true
 hex.workspace = true
-livekit_api.workspace = true
 log.workspace = true
-nanoid.workspace = true
 parking_lot.workspace = true
 prometheus = "0.14"
-prost.workspace = true
 reqwest = { version = "0.11", features = ["json"] }
 rpc.workspace = true
 # sea-orm and sea-orm-macros versions must match exactly.
@@ -60,7 +55,6 @@ sha2.workspace = true
 sqlx = { workspace = true, features = ["any", "migrate"] }
 strum.workspace = true
 telemetry_events.workspace = true
-text.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["full"] }
 toml.workspace = true
@@ -72,68 +66,8 @@ util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-channel.workspace = true
-async-trait.workspace = true
-
-buffer_diff.workspace = true
-call = { workspace = true, features = ["test-support"] }
-channel.workspace = true
-client = { workspace = true, features = ["test-support"] }
-collab = { workspace = true, features = ["test-support"] }
-collab_ui = { workspace = true, features = ["test-support"] }
-collections = { workspace = true, features = ["test-support"] }
-command_palette_hooks.workspace = true
-context_server = { workspace = true, features = ["test-support"] }
-
-ctor.workspace = true
-dap = { workspace = true, features = ["test-support"] }
-dap_adapters = { workspace = true, features = ["test-support"] }
-
-debugger_ui = { workspace = true, features = ["test-support"] }
-editor = { workspace = true, features = ["test-support"] }
-extension.workspace = true
-file_finder.workspace = true
-fs = { workspace = true, features = ["test-support"] }
-git = { workspace = true, features = ["test-support"] }
-git_hosting_providers.workspace = true
-git_ui = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
-gpui_tokio.workspace = true
-http_client.workspace = true
-
-indoc.workspace = true
-language = { workspace = true, features = ["test-support"] }
-language_model = { workspace = true, features = ["test-support"] }
-livekit_client =  { workspace = true, features = ["test-support"] }
-lsp = { workspace = true, features = ["test-support"] }
-menu.workspace = true
-multi_buffer = { workspace = true, features = ["test-support"] }
-notifications = { workspace = true, features = ["test-support"] }
-pretty_assertions.workspace = true
-project = { workspace = true, features = ["test-support"] }
 rand.workspace = true
-recent_projects = { workspace = true, features = ["test-support"] }
-release_channel.workspace = true
-remote = { workspace = true, features = ["test-support"] }
-remote_server.workspace = true
-rpc = { workspace = true, features = ["test-support"] }
-screen_capture.workspace = true
-sea-orm.workspace = true
-serde_json.workspace = true
-session = { workspace = true, features = ["test-support"] }
-settings = { workspace = true, features = ["test-support"] }
-sqlx.workspace = true
-task.workspace = true
-theme.workspace = true
-theme_settings = { workspace = true, features = ["test-support"] }
-title_bar = { workspace = true, features = ["test-support"] }
-
-unindent.workspace = true
-util.workspace = true
-workspace = { workspace = true, features = ["test-support"] }
-worktree = { workspace = true, features = ["test-support"] }
-zed_actions.workspace = true
-zlog.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["sea-orm-macros"]

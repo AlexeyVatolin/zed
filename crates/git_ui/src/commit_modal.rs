@@ -153,7 +153,6 @@ impl CommitModal {
                 }
             }
             git_panel.set_modal_open(true, cx);
-            git_panel.load_local_committer(cx);
         });
 
         let dock = workspace.dock_at_position(git_panel.position(window, cx));
@@ -185,11 +184,9 @@ impl CommitModal {
             git_panel.set_modal_open(true, cx);
             let buffer = git_panel.commit_message_buffer(cx);
             let panel_editor = git_panel.commit_editor.clone();
-            let project = git_panel.project.clone();
 
             cx.new(|cx| {
-                let mut editor =
-                    commit_message_editor(buffer, None, project.clone(), false, window, cx);
+                let mut editor = commit_message_editor(buffer, None, false, window, cx);
                 editor.sync_selections(panel_editor, cx).detach();
 
                 editor
@@ -352,7 +349,6 @@ impl CommitModal {
             can_commit,
             tooltip,
             commit_label,
-            co_authors,
             generate_commit_message,
             active_repo,
             commit_options,
@@ -361,7 +357,6 @@ impl CommitModal {
         ) = self.git_panel.update(cx, |git_panel, cx| {
             let (can_commit, tooltip) = git_panel.configure_commit_button(cx);
             let title = git_panel.commit_button_title();
-            let co_authors = git_panel.render_co_authors(cx);
             let generate_commit_message =
                 git_panel.render_generate_commit_message_button(false, cx);
             let active_repo = git_panel.active_repository.clone();
@@ -371,7 +366,6 @@ impl CommitModal {
                 can_commit,
                 tooltip,
                 title,
-                co_authors,
                 generate_commit_message,
                 active_repo,
                 commit_options,
@@ -443,8 +437,7 @@ impl CommitModal {
                             .overflow_x_hidden()
                             .child(branch_picker),
                     )
-                    .children(generate_commit_message)
-                    .children(co_authors),
+                    .children(generate_commit_message),
             )
             .child(
                 h_flex()
