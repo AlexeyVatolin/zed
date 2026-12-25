@@ -116,6 +116,7 @@ set -euo pipefail
 name="$1"
 root="$2"
 relative="$3"
+revision="${4:-}"
 case "$root" in '~/'*) root="$HOME/${root:2}" ;; esac
 [[ "$root" == /* && "$root" != / && "$root" != "$HOME" ]] || { echo 'Invalid Arc mount root' >&2; exit 1; }
 mkdir -p -- "$root"
@@ -123,7 +124,13 @@ root="$(cd -- "$root" && pwd -P)"
 [[ "$root" != / && "$root" != "$HOME" ]] || { echo 'Invalid Arc mount root' >&2; exit 1; }
 mount="$root/$name"
 [[ ! -L "$mount" ]] || { echo 'Arc mount path is a symbolic link' >&2; exit 1; }
-if [[ -e "$mount" ]]; then
+if [[ -n "$revision" ]]; then
+    store="$HOME/.arc/stores/${mount//\//_}"
+    [[ ! -e "$mount" && ! -e "$store" && ! -L "$store" ]] || { echo 'Workspace or Arc store already exists. Choose a new name.' >&2; exit 1; }
+    mkdir -- "$mount"
+    arc mount --at "$revision" "$mount" >&2
+    [[ "$(cd -- "$mount" && arc rev-parse HEAD)" == "$revision" ]] || { echo "Unexpected revision at $mount" >&2; exit 1; }
+elif [[ -e "$mount" ]]; then
     [[ -d "$mount" && -e "$mount/.arcadia.root" ]] || { echo 'Directory exists but is not an Arc mount' >&2; exit 1; }
 else
     arc mount "$mount" >&2
@@ -160,7 +167,7 @@ if [[ -e "$mount" ]]; then rm -r -- "$mount"; fi
 if [[ -e "$store" ]]; then rm -r -- "$store"; fi
 "#;
 
-fn script_command(
+pub(crate) fn script_command(
     connection: Option<&dyn RemoteConnection>,
     script: &str,
     arguments: &[String],
@@ -212,8 +219,15 @@ pub async fn create_workspace(
     config: &ArcWorkspacesConfig,
     name: String,
     workspace_type: String,
+    revision: Option<&str>,
 ) -> Result<ArcWorkspace> {
     validate_name(&name)?;
+    if let Some(revision) = revision {
+        ensure!(
+            crate::arc_pull_requests::valid_hash(revision),
+            "Invalid Arc revision"
+        );
+    }
     let relative = config
         .types
         .get(&workspace_type)
@@ -226,7 +240,12 @@ pub async fn create_workspace(
     let output = run_script(
         connection,
         CREATE_SCRIPT,
-        &[name.clone(), config.mount_root.clone(), relative.clone()],
+        &[
+            name.clone(),
+            config.mount_root.clone(),
+            relative.clone(),
+            revision.unwrap_or_default().to_owned(),
+        ],
     )
     .await?;
     let mut lines = output.lines();
@@ -349,11 +368,7 @@ pub fn begin_deletion(
         cx.set_global(PendingDeletes::default());
     }
     let pending = cx.global::<PendingDeletes>().0.clone();
-    let key = format!(
-        "{}:{}",
-        options.host_key(),
-        workspace.mount_path
-    );
+    let key = format!("{}:{}", options.host_key(), workspace.mount_path);
     ensure!(
         pending.lock().insert(key.clone()),
         "This Arc workspace is already being deleted"
@@ -448,7 +463,8 @@ pub async fn finish_deletion(
                             let Some(client) = project.read(cx).remote_client() else {
                                 continue;
                             };
-                            if options.identity() != client.read(cx).connection_options().identity() {
+                            if options.identity() != client.read(cx).connection_options().identity()
+                            {
                                 continue;
                             }
                             let ids: Vec<_> = project
@@ -513,9 +529,17 @@ printf '%s\n' "$*" >> "$HOME/commands"
 operation="$1"; shift
 case "$operation" in
 mount)
+    if [[ "$1" == --at ]]; then
+        printf '%s' "$2" > "$HOME/revision"
+        shift 2
+    fi
     mount="$1"
     mkdir -p "$mount/custom/project" "$HOME/.arc/stores/${mount//\//_}"
     touch "$mount/.arcadia.root" "$HOME/.arc/stores/${mount//\//_}/data"
+    ;;
+rev-parse)
+    [[ "$1" == HEAD ]]
+    cat "$HOME/revision"
     ;;
 unmount)
     if [[ "$1" != --force && "${NORMAL_FAIL:-0}" == 1 ]]; then echo 'mount is busy' >&2; exit 1; fi
@@ -640,6 +664,38 @@ printf 'git version arc2git-zed\n'
                 .count(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pr_workspace_pins_revision_and_refuses_existing_mount_and_store() -> Result<()> {
+        let fixture = ArcFixture::new()?;
+        let revision = "a".repeat(40);
+        let args = [
+            "sample",
+            "~/arcadia-worktrees",
+            "custom/project",
+            revision.as_str(),
+        ];
+        let created = fixture.run(CREATE_SCRIPT, &args, &[])?;
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.home.join("revision"))?,
+            revision
+        );
+        let duplicate = fixture.run(CREATE_SCRIPT, &args, &[])?;
+        assert!(!duplicate.status.success());
+        assert!(duplicate.stdout.is_empty());
+        assert!(fixture.mount().join(".arcadia.root").exists());
+        let other = ArcFixture::new()?;
+        std::fs::create_dir_all(other.store())?;
+        let collision = other.run(CREATE_SCRIPT, &args, &[])?;
+        assert!(!collision.status.success());
+        assert!(!other.mount().exists());
         Ok(())
     }
 

@@ -478,6 +478,36 @@ impl CommitView {
         fold: bool,
         cx: &mut AsyncWindowContext,
     ) -> Result<(BufferId, FileStatus)> {
+        let worktree_id = repository
+            .read_with(cx, |repository, cx| {
+                worktree_id_for_repo_path(repository, project.read(cx), &file.path, cx)
+            })
+            .context("project has no worktrees")?;
+
+        let editor = commit_view.read_with(cx, |view, _| view.editor.clone())?;
+        Self::append_snapshot_file(
+            &editor,
+            file,
+            worktree_id,
+            commit_sha,
+            language_registry,
+            FILE_NAMESPACE_SORT_PREFIX,
+            fold,
+            cx,
+        )
+        .await
+    }
+
+    pub(crate) async fn append_snapshot_file(
+        editor: &Entity<SplittableEditor>,
+        file: CommitFile,
+        worktree_id: WorktreeId,
+        commit_sha: &str,
+        language_registry: &Arc<LanguageRegistry>,
+        sort_prefix: u64,
+        fold: bool,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<(BufferId, FileStatus)> {
         let is_created = file.old_text.is_none();
         let is_deleted = file.new_text.is_none();
         let is_binary = file.is_binary;
@@ -489,12 +519,6 @@ impl CommitView {
         } else {
             raw_new_text
         };
-
-        let worktree_id = repository
-            .read_with(cx, |repository, cx| {
-                worktree_id_for_repo_path(repository, project.read(cx), &file.path, cx)
-            })
-            .context("project has no worktrees")?;
 
         let short_sha = commit_sha
             .get(0..git::SHORT_SHA_LENGTH)
@@ -546,8 +570,12 @@ impl CommitView {
         let (excerpt_ranges, path) = cx.update(|_window, cx| {
             let snapshot = buffer.read(cx).snapshot();
             let path = PathKey::with_sort_prefix(
-                FILE_NAMESPACE_SORT_PREFIX,
-                snapshot.file().unwrap().path().clone(),
+                sort_prefix,
+                snapshot
+                    .file()
+                    .context("Missing snapshot file")?
+                    .path()
+                    .clone(),
             );
 
             let ranges = if is_binary {
@@ -565,8 +593,8 @@ impl CommitView {
                 }
             };
 
-            (ranges, path)
-        })?;
+            anyhow::Ok((ranges, path))
+        })??;
 
         // Batch the insertion of excerpts and yield between batches, to avoid
         // blocking the main thread when a single file has many hunks.
@@ -577,27 +605,25 @@ impl CommitView {
             let is_first_batch = batch_end == 0;
             batch_end = (batch_end + EXCERPT_BATCH_SIZE).min(total);
             let ranges = excerpt_ranges[..batch_end].to_vec();
-            commit_view.update_in(cx, |commit_view, window, cx| {
-                commit_view.editor.update(cx, |editor, cx| {
-                    editor.update_excerpts_for_path(
-                        path.clone(),
-                        buffer.clone(),
-                        ranges,
-                        multibuffer_context_lines(cx),
-                        buffer_diff.clone(),
-                        cx,
-                    );
+            editor.update_in(cx, |editor, window, cx| {
+                editor.update_excerpts_for_path(
+                    path.clone(),
+                    buffer.clone(),
+                    ranges,
+                    multibuffer_context_lines(cx),
+                    buffer_diff.clone(),
+                    cx,
+                );
 
-                    if is_first_batch && editor.diff_view_style() == DiffViewStyle::Split {
-                        editor.split(window, cx);
-                    }
+                if is_first_batch && editor.diff_view_style() == DiffViewStyle::Split {
+                    editor.split(window, cx);
+                }
 
-                    if is_first_batch && fold {
-                        editor.rhs_editor().update(cx, |editor, cx| {
-                            editor.fold_buffer(buffer_id, cx);
-                        });
-                    }
-                });
+                if is_first_batch && fold {
+                    editor.rhs_editor().update(cx, |editor, cx| {
+                        editor.fold_buffer(buffer_id, cx);
+                    });
+                }
             })?;
             if batch_end < total {
                 yield_now().await;
