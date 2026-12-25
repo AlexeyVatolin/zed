@@ -1,5 +1,6 @@
-pub mod arc_workspaces;
 pub mod active_file_name;
+pub mod arc_pull_requests;
+pub mod arc_workspaces;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;

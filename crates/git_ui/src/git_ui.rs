@@ -4,6 +4,7 @@ use editor::{Editor, actions::DiffClipboardWithSelectionData};
 
 use workspace::{Toast, notifications::NotificationId};
 
+pub mod arc_pull_requests;
 mod blame_ui;
 pub mod clone;
 

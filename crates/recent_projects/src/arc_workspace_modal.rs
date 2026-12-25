@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
+use workspace::arc_pull_requests::{RevealPullRequest, Snapshot};
 
 use anyhow::{Context as _, Result};
 use editor::Editor;
@@ -16,6 +17,83 @@ use workspace::{
 };
 
 use crate::open_remote_project;
+
+pub fn open_arc_pr_workspace(
+    workspace: &mut Workspace,
+    snapshot: Arc<Snapshot>,
+    reveal: RevealPullRequest,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().read(cx);
+    let remote = if let Some(session) = project.remote_client() {
+        let options = session.read(cx).connection_options().clone();
+        let Some(server) = arc_workspaces::ssh_connection(&options, cx) else {
+            workspace.show_error(
+                anyhow::anyhow!("Save this SSH connection before creating an Arc workspace"),
+                cx,
+            );
+            return;
+        };
+        Some(RemoteArcWorkspace {
+            options,
+            server,
+            session,
+        })
+    } else {
+        None
+    };
+    let config = match &remote {
+        Some(remote) => arc_workspaces::config_for_connection(&remote.options, cx),
+        None => arc_workspaces::local_config(cx),
+    };
+    let Some(config) = config.or_else(|| {
+        let path = snapshot.project_path.clone().or_else(|| {
+            snapshot
+                .files
+                .first()?
+                .path
+                .split_once('/')
+                .map(|(root, _)| root.to_owned())
+        })?;
+        Some(ArcWorkspacesConfig {
+            mount_root: "~/arcadia-workspaces".into(),
+            types: [("Project".to_owned(), path)].into_iter().collect(),
+        })
+    }) else {
+        workspace.show_error(
+            anyhow::anyhow!("Configure arc_workspaces.types to choose a project directory"),
+            cx,
+        );
+        return;
+    };
+    let weak = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        ArcWorkspaceModal::new(
+            weak,
+            config,
+            remote,
+            true,
+            Some((snapshot, reveal)),
+            window,
+            cx,
+        )
+    });
+}
+
+fn matching_type(config: &ArcWorkspacesConfig, paths: &[&str]) -> Option<String> {
+    config
+        .types
+        .iter()
+        .filter(|(_, prefix)| {
+            !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| std::path::Path::new(path).starts_with(prefix))
+        })
+        .max_by_key(|(_, prefix)| prefix.len())
+        .map(|(name, _)| name.clone())
+}
 
 pub fn open_local_arc_workspace_modal(
     source: &Entity<Workspace>,
@@ -119,7 +197,7 @@ fn show_arc_workspace_modal(
 ) {
     let weak = cx.entity().downgrade();
     source.toggle_modal(window, cx, |window, cx| {
-        ArcWorkspaceModal::new(weak, config, remote, create_new_window, window, cx)
+        ArcWorkspaceModal::new(weak, config, remote, create_new_window, None, window, cx)
     });
 }
 
@@ -184,6 +262,7 @@ struct ArcWorkspaceModal {
     source: WeakEntity<Workspace>,
     config: ArcWorkspacesConfig,
     remote: Option<RemoteArcWorkspace>,
+    pull_request: Option<(Arc<Snapshot>, RevealPullRequest)>,
     name_editor: Entity<Editor>,
     workspace_type: String,
     create_new_window: bool,
@@ -197,20 +276,37 @@ impl ArcWorkspaceModal {
         config: ArcWorkspacesConfig,
         remote: Option<RemoteArcWorkspace>,
         create_new_window: bool,
+        pull_request: Option<(Arc<Snapshot>, RevealPullRequest)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let name_editor = cx.new(|cx| Editor::single_line(window, cx));
         name_editor.update(cx, |editor, cx| {
             editor.set_placeholder_text("Workspace name", window, cx);
+            if let Some((snapshot, _)) = &pull_request {
+                editor.set_text(format!("pr-{}", snapshot.request.id), window, cx);
+            }
             editor.focus_handle(cx).focus(window, cx);
         });
-        let workspace_type = config.types.keys().next().cloned().unwrap_or_default();
+        let workspace_type = pull_request
+            .as_ref()
+            .and_then(|(snapshot, _)| {
+                let paths = snapshot
+                    .files
+                    .iter()
+                    .map(|file| file.path.as_str())
+                    .collect::<Vec<_>>();
+                matching_type(&config, &paths)
+                    .or_else(|| matching_type(&config, &[snapshot.project_path.as_deref()?]))
+            })
+            .or_else(|| config.types.keys().next().cloned())
+            .unwrap_or_default();
         Self {
             source,
             config,
             remote,
             name_editor,
+            pull_request,
             workspace_type,
             create_new_window,
             creating: false,
@@ -248,6 +344,7 @@ impl ArcWorkspaceModal {
         let Some(source) = self.source.upgrade() else {
             return;
         };
+        let pull_request = self.pull_request.clone();
         let config = self.config.clone();
         let remote = self.remote.clone();
         let workspace_type = self.workspace_type.clone();
@@ -269,6 +366,9 @@ impl ArcWorkspaceModal {
                     &config,
                     name,
                     workspace_type,
+                    pull_request
+                        .as_ref()
+                        .map(|(snapshot, _)| snapshot.head.as_str()),
                 )
                 .await?;
                 if let Some(remote) = &remote {
@@ -292,38 +392,51 @@ impl ArcWorkspaceModal {
                     })?;
                 }
                 let path = PathBuf::from(arc_workspace.project_path);
-                if let Some(remote) = remote {
-                    open_remote_project(
-                        remote.options,
-                        vec![path],
-                        app_state,
-                        OpenOptions {
-                            requesting_window,
-                            ..Default::default()
-                        },
-                        cx,
+                let opened = if let Some(remote) = remote {
+                    Some(
+                        open_remote_project(
+                            remote.options,
+                            vec![path],
+                            app_state,
+                            OpenOptions {
+                                requesting_window,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                        .await?,
                     )
-                    .await?;
                 } else if let Some(requesting_window) = requesting_window {
                     requesting_window
                         .update(cx, |multi_workspace, window, cx| {
                             multi_workspace.open_project(vec![path], OpenMode::Activate, window, cx)
                         })?
                         .await?;
+                    None
                 } else {
-                    cx.update(|cx| {
-                        workspace::open_paths(
-                            &[path],
-                            app_state,
-                            OpenOptions {
-                                open_mode: OpenMode::NewWindow,
-                                workspace_matching: WorkspaceMatching::None,
-                                ..Default::default()
-                            },
-                            cx,
-                        )
-                    })
-                    .await?;
+                    Some(
+                        cx.update(|cx| {
+                            workspace::open_paths(
+                                &[path],
+                                app_state,
+                                OpenOptions {
+                                    open_mode: OpenMode::NewWindow,
+                                    workspace_matching: WorkspaceMatching::None,
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        })
+                        .await?
+                        .window,
+                    )
+                };
+                if let (Some(opened), Some((snapshot, reveal))) = (opened, pull_request) {
+                    opened.update(cx, |multi, window, cx| {
+                        multi
+                            .workspace()
+                            .update(cx, |workspace, cx| reveal(workspace, snapshot, window, cx));
+                    })?;
                 }
                 Ok(())
             }
@@ -398,6 +511,12 @@ impl Render for ArcWorkspaceModal {
                         ))
                         .color(Color::Muted),
                     )
+                    .when_some(self.pull_request.as_ref(), |view, (snapshot, _)| {
+                        view.child(
+                            Label::new(format!("PR #{} · {}", snapshot.request.id, snapshot.head))
+                                .size(LabelSize::Small),
+                        )
+                    })
                     .child(Label::new("Name"))
                     .child(
                         div()
@@ -459,6 +578,29 @@ impl Render for ArcWorkspaceModal {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn pr_workspace_chooses_most_specific_common_directory() {
+        let config = ArcWorkspacesConfig {
+            mount_root: "~/work".into(),
+            types: [
+                ("root".into(), "src".into()),
+                ("app".into(), "src/app".into()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(
+            matching_type(&config, &["src/app/a", "src/app/b"]).as_deref(),
+            Some("app")
+        );
+        assert_eq!(
+            matching_type(&config, &["src/app/a", "src/apple/b"]).as_deref(),
+            Some("root")
+        );
+        assert!(matching_type(&config, &[]).is_none());
+        assert!(matching_type(&config, &["other/a"]).is_none());
+    }
 
     #[cfg(unix)]
     #[gpui::test]

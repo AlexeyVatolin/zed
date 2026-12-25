@@ -45,6 +45,33 @@ executable. It does not change Git in terminals or other programs. After changin
 the setting, reopen the project. With `arc_executable` unset, existing behavior
 is preserved.
 
+## Arc pull requests
+
+Open an Arc project locally on Unix or over SSH. Select **Arc Pull Requests** in
+the right dock, run `arc_pull_requests::ToggleFocus` from the command palette,
+or press `cmd-alt-shift-p` on macOS. The host that holds the project needs
+an authenticated `arc` on its PATH. The panel uses Arc directly and requires
+neither the Git adapter nor a separate Arcanum client.
+
+**Incoming** lists open subscriptions using `arc pr list --in`. **Outgoing**
+includes PRs you authored or coauthored. Reopen the panel or click Refresh to
+update the list. Click a PR to expand its files and open a read-only diff in
+the editor. Select a file to jump to it or prioritize its download. The two
+diff controls switch between unified and split views.
+
+The preview compares the submitted base and merge revisions from
+`arc pr changes`. Local changes stay untouched. Refresh and reopen the PR
+to load a newer iteration. Binary files have a placeholder. The preview
+limits each file version to 2 MiB and the submitted patch to 32 MiB.
+
+**New Arc Workspace** mounts the author's commit in a fresh directory and
+opens the same diff in a new window. Review the suggested name and project
+type before creating it. Zed uses the most specific matching directory in
+`arc_workspaces.types` for the current host. Without a configured mapping,
+Zed suggests the current project under `~/arcadia-workspaces`. Save the
+SSH connection in Zed before creating a remote workspace. Existing mounts
+and stores are never repurposed for a PR.
+
 ## Repository Activation
 
 When a project is rooted at a git repository, or at a subdirectory of one, all repositories in it are active immediately.
