@@ -596,15 +596,15 @@ impl CommitView {
             anyhow::Ok((ranges, path))
         })??;
 
-        // Batch the insertion of excerpts and yield between batches, to avoid
-        // blocking the main thread when a single file has many hunks.
-        const EXCERPT_BATCH_SIZE: usize = 10;
+        // Each update replaces the entire prefix. Grow it geometrically so a large
+        // diff processes O(n) ranges in total while still showing the first hunks early.
+        const FIRST_BATCH: usize = 10;
         let total = excerpt_ranges.len();
         let mut batch_end = 0;
         while batch_end < total {
             let is_first_batch = batch_end == 0;
-            batch_end = (batch_end + EXCERPT_BATCH_SIZE).min(total);
-            let ranges = excerpt_ranges[..batch_end].to_vec();
+            batch_end = (batch_end * 2).max(FIRST_BATCH).min(total);
+            let ranges = excerpt_ranges[..batch_end].iter().cloned();
             editor.update_in(cx, |editor, window, cx| {
                 editor.update_excerpts_for_path(
                     path.clone(),

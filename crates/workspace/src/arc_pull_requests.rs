@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use futures_lite::AsyncReadExt;
@@ -153,7 +153,10 @@ impl ArcRepository {
             },
             async {
                 timeout.await;
-                bail!("Arc request timed out")
+                bail!(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Arc request timed out"
+                ))
             },
         )
         .await
@@ -225,40 +228,111 @@ impl ArcRepository {
         })
     }
 
-    pub async fn contents(&self, snapshot: &Snapshot, file: &Change) -> Result<FileContents> {
-        let show = async |revision: &str, path: &str| {
-            self.run(&["show", &format!("{revision}:{path}")], 2 << 20)
+    pub async fn read_batch(
+        &self,
+        snapshot: &Snapshot,
+        indices: &[usize],
+    ) -> Vec<(usize, Result<FileContents>)> {
+        let mut results = Vec::with_capacity(indices.len());
+        let mut pending = vec![indices];
+        while let Some(group) = pending.pop() {
+            if group.is_empty() {
+                continue;
+            }
+            let versions = group
+                .iter()
+                .map(|&index| snapshot.files[index].versions(snapshot))
+                .collect::<Vec<_>>();
+            let mut args = vec!["show", "--json"];
+            args.extend(versions.iter().flatten().flatten().map(String::as_str));
+            let batch = self
+                .run(&args, 16 << 20)
                 .await
-        };
-        let (before, after) = futures::try_join!(
-            async {
-                match (&*file.status, &file.source) {
-                    ("new file", _) => Ok(None),
-                    ("renamed" | "copied", Some(source)) => {
-                        show(&source.commit, &source.path).await.map(Some)
-                    }
-                    _ => show(&snapshot.base, &file.path).await.map(Some),
+                .and_then(|output| parse_blobs(&output, &versions));
+            match batch {
+                Ok(files) => results.extend(group.iter().copied().zip(files.into_iter().map(Ok))),
+                // Isolate unavailable files and unusually large batches, but don't retry
+                // transport failures or timeouts for every file in the batch.
+                Err(error) if group.len() > 1 && !error.is::<std::io::Error>() => {
+                    log::debug!("Splitting Arc preview request: {error:#}");
+                    let (left, right) = group.split_at(group.len() / 2);
+                    pending.extend([right, left]);
                 }
-            },
-            async {
-                if file.status == "deleted" {
-                    Ok(None)
-                } else {
-                    show(&snapshot.merge, &file.path).await.map(Some)
+                Err(error) => {
+                    results.extend(
+                        group
+                            .iter()
+                            .map(|&index| (index, Err(anyhow::anyhow!("{error:#}")))),
+                    );
                 }
             }
-        )?;
-        let binary = [&before, &after]
-            .into_iter()
-            .flatten()
-            .any(|bytes| bytes.contains(&0) || std::str::from_utf8(bytes).is_err());
-        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap_or_default();
-        Ok(FileContents {
-            before: before.map(text),
-            after: after.map(text),
-            binary,
-        })
+        }
+        results
     }
+}
+
+const MAX_FILE_BYTES: u64 = 2 << 20;
+
+impl Change {
+    fn versions(&self, snapshot: &Snapshot) -> [Option<String>; 2] {
+        let before = match (&*self.status, &self.source) {
+            ("new file", _) => None,
+            ("renamed" | "copied", Some(source)) => {
+                Some(format!("{}:{}", source.commit, source.path))
+            }
+            _ => Some(format!("{}:{}", snapshot.base, self.path)),
+        };
+        let after = (self.status != "deleted").then(|| format!("{}:{}", snapshot.merge, self.path));
+        [before, after]
+    }
+}
+
+fn parse_blobs(output: &[u8], versions: &[[Option<String>; 2]]) -> Result<Vec<FileContents>> {
+    #[derive(Deserialize)]
+    struct Blob<'a> {
+        #[serde(rename = "type")]
+        kind: String,
+        // Arc writes non-UTF-8 bytes verbatim, even inside JSON strings.
+        #[serde(borrow)]
+        content: Cow<'a, [u8]>,
+    }
+    // Arc returns one object per revision:path argument in argument order, including duplicates.
+    let blobs: Vec<Blob> = serde_json::from_slice(output)?;
+    ensure!(
+        blobs.len() == versions.iter().flatten().flatten().count(),
+        "Unexpected Arc blob count"
+    );
+    let mut blobs = blobs.into_iter();
+    let mut files = Vec::with_capacity(versions.len());
+    for pair in versions {
+        let mut binary = false;
+        let mut contents = [None, None];
+        for (version, slot) in pair.iter().zip(&mut contents) {
+            if version.is_some() {
+                let blob = blobs.next().context("Missing Arc blob")?;
+                ensure!(blob.kind == "blob", "Expected an Arc blob");
+                ensure!(
+                    blob.content.len() as u64 <= MAX_FILE_BYTES,
+                    "Arc file exceeds the preview size limit"
+                );
+                binary |= blob.content.contains(&0);
+                *slot = Some(match String::from_utf8(blob.content.into_owned()) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        binary = true;
+                        String::new()
+                    }
+                });
+            }
+        }
+        let [before, after] = contents;
+        files.push(FileContents {
+            before,
+            after,
+            binary,
+        });
+    }
+    Ok(files)
 }
 
 async fn read_limited(reader: impl futures_lite::AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>> {
@@ -417,6 +491,38 @@ mod tests {
         assert!(revisions(b"+arc diff bogus bogus path").is_err());
         assert!(revisions(b"arc diff --help trunk path").is_err());
         assert!(!valid_hash(&empty));
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_ordered_arc_blobs_with_missing_sides_and_binary_data() -> Result<()> {
+        let versions = [
+            [None, Some("merge:new".into())],
+            [Some("base:old".into()), None],
+            [Some("source:old".into()), Some("merge:renamed".into())],
+            [Some("base:binary".into()), Some("merge:binary".into())],
+        ];
+        let output = b"[
+            {\"type\":\"blob\",\"content\":\"new\\n\"},
+            {\"type\":\"blob\",\"content\":\"old\"},
+            {\"type\":\"blob\",\"content\":\"old\"},
+            {\"type\":\"blob\",\"content\":\"renamed\"},
+            {\"type\":\"blob\",\"content\":\"\x89PNG\"},
+            {\"type\":\"blob\",\"content\":\"\\u0000\"}
+        ]";
+        let files = parse_blobs(output, &versions)?;
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0].before, None);
+        assert_eq!(files[0].after.as_deref(), Some("new\n"));
+        assert_eq!(files[1].before.as_deref(), Some("old"));
+        assert_eq!(files[1].after, None);
+        assert_eq!(files[2].before.as_deref(), Some("old"));
+        assert_eq!(files[2].after.as_deref(), Some("renamed"));
+        assert!(!files[2].binary);
+        assert!(files[3].binary);
+        assert!(parse_blobs(output, &versions[..3]).is_err());
+        assert!(parse_blobs(b"[]", &versions).is_err());
+        assert!(parse_blobs(br#"[{"type":"tree","content":""}]"#, &versions[..1]).is_err());
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use editor::{
     DiffStyleControls, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer,
     SelectionEffects, SplittableEditor, scroll::Autoscroll,
@@ -107,23 +107,40 @@ impl PullRequestView {
                 let editor = editor.clone();
                 let snapshot = snapshot.clone();
                 async move |this, cx| {
-                    while let Ok(Some(index)) = this.update(cx, |view, _| view.queue.pop_front()) {
-                        let content = cx.background_spawn({
-                            let snapshot = snapshot.clone();
-                            let repository = repository.clone();
-                            async move {
-                                let file = &snapshot.files[index];
-                                let contents = repository.contents(&snapshot, file).await?;
-                                anyhow::Ok(CommitFile {
-                                    path: RepoPath::new(&file.path)?,
-                                    old_text: contents.before,
-                                    new_text: contents.after,
-                                    is_binary: contents.binary,
+                    const BATCH_SIZE: usize = 16;
+                    let mut ready = BTreeMap::new();
+                    while let Ok(Some((index, batch))) = this.update(cx, |view, _| {
+                        let index = *view.queue.front()?;
+                        let batch = if ready.contains_key(&index) {
+                            view.queue.pop_front();
+                            Vec::new()
+                        } else if ready.is_empty() {
+                            view.queue.iter().take(BATCH_SIZE).copied().collect()
+                        } else {
+                            // A click moved an uncached file ahead of the current batch.
+                            vec![index]
+                        };
+                        Some((index, batch))
+                    }) {
+                        if !batch.is_empty() {
+                            let loaded = cx
+                                .background_spawn({
+                                    let snapshot = snapshot.clone();
+                                    let repository = repository.clone();
+                                    async move { repository.read_batch(&snapshot, &batch).await }
                                 })
-                            }
-                        });
+                                .await;
+                            ready.extend(loaded);
+                            continue;
+                        }
                         let result: Result<()> = async {
-                            let file = content.await?;
+                            let contents = ready.remove(&index).context("Missing Arc file")??;
+                            let file = CommitFile {
+                                path: RepoPath::new(&snapshot.files[index].path)?,
+                                old_text: contents.before,
+                                new_text: contents.after,
+                                is_binary: contents.binary,
+                            };
                             CommitView::append_snapshot_file(
                                 &editor,
                                 file,
