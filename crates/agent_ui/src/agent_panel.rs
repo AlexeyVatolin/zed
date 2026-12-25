@@ -5861,10 +5861,6 @@ impl Panel for AgentPanel {
         }
     }
 
-    fn remote_id() -> Option<proto::PanelId> {
-        Some(proto::PanelId::AssistantPanel)
-    }
-
     fn icon(&self, _window: &Window, cx: &App) -> Option<IconName> {
         (self.enabled(cx) && AgentSettings::get_global(cx).button).then_some(IconName::ZedAssistant)
     }

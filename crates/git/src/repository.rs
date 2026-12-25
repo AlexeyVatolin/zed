@@ -1345,56 +1345,9 @@ impl RealGitRepository {
     }
 }
 
-#[derive(Debug)]
-pub struct GitCommitter {
-    pub name: Option<String>,
-    pub email: Option<String>,
-}
-
 #[derive(Clone, Debug)]
 pub struct GitCommitTemplate {
     pub template: String,
-}
-
-pub async fn get_git_committer(cx: &AsyncApp) -> GitCommitter {
-    if cfg!(any(feature = "test-support", test)) {
-        return GitCommitter {
-            name: None,
-            email: None,
-        };
-    }
-
-    let git_binary_path =
-        if cfg!(target_os = "macos") && option_env!("ZED_BUNDLE").as_deref() == Some("true") {
-            cx.update(|cx| {
-                cx.path_for_auxiliary_executable("git")
-                    .context("could not find git binary path")
-                    .log_err()
-            })
-        } else {
-            None
-        };
-
-    let git = GitBinary::new(
-        git_binary_path.unwrap_or(PathBuf::from("git")),
-        paths::home_dir().clone(),
-        paths::home_dir().join(".git"),
-        cx.background_executor().clone(),
-        true,
-    );
-
-    cx.background_spawn(async move {
-        let name = git
-            .run(&["config", "--global", "user.name"])
-            .await
-            .log_err();
-        let email = git
-            .run(&["config", "--global", "user.email"])
-            .await
-            .log_err();
-        GitCommitter { name, email }
-    })
-    .await
 }
 
 fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {

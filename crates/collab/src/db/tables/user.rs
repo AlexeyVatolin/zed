@@ -13,31 +13,6 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {
-    #[sea_orm(has_one = "super::room_participant::Entity")]
-    RoomParticipant,
-    #[sea_orm(has_many = "super::project::Entity")]
-    HostedProjects,
-    #[sea_orm(has_many = "super::channel_member::Entity")]
-    ChannelMemberships,
-}
-
-impl Related<super::room_participant::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::RoomParticipant.def()
-    }
-}
-
-impl Related<super::project::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::HostedProjects.def()
-    }
-}
-
-impl Related<super::channel_member::Entity> for Entity {
-    fn to() -> RelationDef {
-        Relation::ChannelMemberships.def()
-    }
-}
+pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}

@@ -24,7 +24,6 @@ pub struct SshRunningKernel {
     _local_connection_file: PathBuf,
     kernel_id: String,
     project: Entity<Project>,
-    project_id: u64,
 }
 
 impl SshRunningKernel {
@@ -36,14 +35,10 @@ impl SshRunningKernel {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Box<dyn RunningKernel>>> {
-        let client = project.read(cx).client();
         let remote_client = project.read(cx).remote_client();
-        let project_id = project
-            .read(cx)
-            .remote_id()
-            .unwrap_or(proto::REMOTE_SERVER_PROJECT_ID);
 
         window.spawn(cx, async move |cx| {
+            let remote_client = remote_client.context("no SSH client for kernel")?;
             let command = kernel_spec
                 .kernelspec
                 .argv
@@ -61,19 +56,12 @@ impl SshRunningKernel {
             let request = proto::SpawnKernel {
                 kernel_name: kernel_spec.name.clone(),
                 working_directory: working_directory.to_string_lossy().to_string(),
-                project_id,
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
                 command,
                 args,
             };
-            let response = if let Some(remote_client) = remote_client.as_ref() {
-                remote_client
-                    .read_with(cx, |client, _| client.proto_client())
-                    .request(request)
-                    .await?
-            } else {
-                client.request(request).await?
-            };
 
+            let response = remote_client.read_with(cx, |client, _| client.proto_client()).request(request).await?;
             let kernel_id = response.kernel_id.clone();
             let connection_info: serde_json::Value =
                 serde_json::from_str(&response.connection_file)?;
@@ -111,7 +99,6 @@ impl SshRunningKernel {
                 (local_ports[4], "127.0.0.1".to_string(), remote_hb_port),
             ];
 
-            let remote_client = remote_client.ok_or_else(|| anyhow::anyhow!("no remote client"))?;
             let command_template = cx.update(|_window, cx| {
                 remote_client.read(cx).build_forward_ports_command(forwards)
             })??;
@@ -282,7 +269,6 @@ impl SshRunningKernel {
                 _local_connection_file: local_connection_file,
                 kernel_id,
                 project,
-                project_id,
             }) as Box<dyn RunningKernel>)
         })
     }
@@ -319,13 +305,15 @@ impl RunningKernel for SshRunningKernel {
 
     fn force_shutdown(&mut self, _window: &mut Window, cx: &mut App) -> Task<Result<()>> {
         let kernel_id = self.kernel_id.clone();
-        let project_id = self.project_id;
-        let client = self.project.read(cx).client();
+        let Some(remote) = self.project.read(cx).remote_client() else {
+            return Task::ready(Err(anyhow::anyhow!("no SSH client for kernel")));
+        };
+        let client = remote.read(cx).proto_client();
 
         cx.background_executor().spawn(async move {
             let request = proto::KillKernel {
                 kernel_id,
-                project_id,
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
             };
             client.request::<proto::KillKernel>(request).await?;
             Ok(())

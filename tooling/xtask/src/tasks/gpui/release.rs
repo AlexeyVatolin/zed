@@ -66,7 +66,6 @@ struct CrateMatrixEntry<'a> {
     prepare_ref: bool,
     publish_wait_seconds: u32,
     runner: &'static str,
-    publish_args: &'static str,
 }
 
 impl Release {
@@ -116,19 +115,11 @@ impl Release {
                     prepare_ref: index == 0,
                     publish_wait_seconds,
                     runner: match krate.original_name.as_str() {
-                        "windows-capture" | "gpui_renderer_d3d11" | "gpui_platform_windows" => {
-                            "windows-2022"
-                        }
+                        "gpui_renderer_d3d11" | "gpui_platform_windows" => "windows-2022",
                         "gpui_platform_apple" | "gpui_platform_macos" => {
                             "namespace-profile-mac-large-xcode26"
                         }
                         _ => "namespace-profile-16x32-ubuntu-2204",
-                    },
-                    // `cargo publish` verifies with default features. scap's default `wayland`
-                    // feature needs system dbus and pipewire libraries, and GPUI only uses `x11`.
-                    publish_args: match krate.original_name.as_str() {
-                        "zed-scap" => "--no-default-features --features x11",
-                        _ => "",
                     },
                 });
             }

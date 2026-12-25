@@ -3066,7 +3066,6 @@ fn set_test_organization(user_store: &Entity<UserStore>, cx: &mut TestAppContext
                 OrganizationConfiguration {
                     is_zed_model_provider_enabled: true,
                     is_agent_thread_feedback_enabled: true,
-                    is_collaboration_enabled: true,
                     edit_prediction: OrganizationEditPredictionConfiguration {
                         is_enabled: true,
                         is_feedback_enabled: true,
@@ -4924,7 +4923,6 @@ async fn test_data_collection_disabled_by_organization_configuration(cx: &mut Te
                 OrganizationConfiguration {
                     is_zed_model_provider_enabled: true,
                     is_agent_thread_feedback_enabled: true,
-                    is_collaboration_enabled: true,
                     edit_prediction: OrganizationEditPredictionConfiguration {
                         is_enabled: true,
                         is_feedback_enabled: false,

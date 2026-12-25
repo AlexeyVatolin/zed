@@ -9,11 +9,10 @@ use axum::{
 
 use collab::api::CloudflareIpCountryHeader;
 use collab::{
-    AppState, Config, Result, api::fetch_extensions_from_blob_store_periodically, db, env,
+    AppState, Config, Result, api::fetch_extensions_from_blob_store_periodically, env,
     executor::Executor,
 };
 use collab::{REVISION, ServiceMode, VERSION};
-use db::Database;
 use std::{
     env::args,
     net::{SocketAddr, TcpListener},
@@ -68,8 +67,6 @@ async fn main() -> Result<()> {
             let mut on_shutdown = None;
 
             if mode.is_collab() || mode.is_api() {
-                setup_app_database(&config).await?;
-
                 let state = AppState::new(config, Executor::Production).await?;
 
                 if mode.is_collab() {
@@ -183,16 +180,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[expect(clippy::result_large_err)]
-async fn setup_app_database(config: &Config) -> Result<()> {
-    let db_options = db::ConnectOptions::new(config.database_url.clone());
-    let mut db = Database::new(db_options).await?;
-
-    db.initialize_notification_kinds().await?;
-
-    Ok(())
-}
-
 async fn handle_root(Extension(mode): Extension<ServiceMode>) -> String {
     format!("zed:{mode} v{VERSION} ({})", REVISION.unwrap_or("unknown"))
 }
@@ -200,7 +187,7 @@ async fn handle_root(Extension(mode): Extension<ServiceMode>) -> String {
 #[expect(clippy::result_large_err)]
 async fn handle_liveness_probe(app_state: Option<Extension<Arc<AppState>>>) -> Result<String> {
     if let Some(state) = app_state {
-        state.db.project_count_excluding_admins().await?;
+        state.db.pool.ping().await?;
     }
 
     Ok("ok".to_string())

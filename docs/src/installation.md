@@ -76,11 +76,7 @@ Zed requires macOS 12.0 (Monterey) or later.
 | macOS 15.x         | Sequoia     | Supported      | Supported           |
 | macOS 14.x         | Sonoma      | EOL 2026-09-14 | Supported           |
 | macOS 13.x         | Ventura     | EOL 2025-09-15 | Supported           |
-| macOS 12.x (12.3+) | Monterey    | EOL 2024-09-16 | Supported           |
-| macOS 12.0–12.2    | Monterey    | EOL 2024-09-16 | Partially Supported |
-
-The macOS releases labelled "Partially Supported" (Monterey 12.0–12.2) do not support screen sharing via Zed Collaboration.
-Screen sharing uses [ScreenCaptureKit.framework](https://developer.apple.com/documentation/screencapturekit/), which is available on macOS 12.3 and newer.
+| macOS 12.x         | Monterey    | EOL 2024-09-16 | Supported           |
 
 Apple support status and EOL dates are from [endoflife.date](https://endoflife.date/macos).
 

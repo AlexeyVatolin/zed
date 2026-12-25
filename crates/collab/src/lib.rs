@@ -120,9 +120,6 @@ pub struct Config {
     pub http_port: u16,
     pub database_url: String,
     pub database_max_connections: u32,
-    pub livekit_server: Option<String>,
-    pub livekit_key: Option<String>,
-    pub livekit_secret: Option<String>,
     pub rust_log: Option<String>,
     pub log_json: Option<bool>,
     pub blob_store_url: Option<String>,
@@ -154,9 +151,6 @@ impl Config {
             http_port: 0,
             database_url: "".into(),
             database_max_connections: 0,
-            livekit_server: None,
-            livekit_key: None,
-            livekit_secret: None,
             rust_log: None,
             log_json: None,
             zed_environment: "test".into(),
@@ -197,7 +191,6 @@ impl ServiceMode {
 pub struct AppState {
     pub db: Arc<Database>,
     pub http_client: Option<reqwest::Client>,
-    pub livekit_client: Option<Arc<dyn livekit_api::Client>>,
     pub blob_store_client: Option<aws_sdk_s3::Client>,
     pub executor: Executor,
     pub kinesis_client: Option<::aws_sdk_kinesis::Client>,
@@ -209,24 +202,7 @@ impl AppState {
     pub async fn new(config: Config, executor: Executor) -> Result<Arc<Self>> {
         let mut db_options = db::ConnectOptions::new(config.database_url.clone());
         db_options.max_connections(config.database_max_connections);
-        let mut db = Database::new(db_options).await?;
-        db.initialize_notification_kinds().await?;
-
-        let livekit_client = if let Some(((server, key), secret)) = config
-            .livekit_server
-            .as_ref()
-            .zip(config.livekit_key.as_ref())
-            .zip(config.livekit_secret.as_ref())
-        {
-            Some(Arc::new(livekit_api::LiveKitClient::new(
-                server.clone(),
-                key.clone(),
-                secret.clone(),
-            )) as Arc<dyn livekit_api::Client>)
-        } else {
-            None
-        };
-
+        let db = Database::new(db_options).await?;
         let user_agent = format!("Collab/{VERSION} ({})", REVISION.unwrap_or("unknown"));
         let http_client = reqwest::Client::builder()
             .user_agent(user_agent)
@@ -237,7 +213,6 @@ impl AppState {
         let this = Self {
             db: db.clone(),
             http_client: Some(http_client.clone()),
-            livekit_client,
             blob_store_client: build_blob_store_client(&config).await.log_err(),
             executor,
             kinesis_client: if config.kinesis_access_key.is_some() {

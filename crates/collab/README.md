@@ -1,8 +1,6 @@
 # Zed Server
 
-This crate is what we run at https://collab.zed.dev.
-
-It contains our back-end logic for collaboration, to which we connect from the Zed client via a websocket after authenticating via https://zed.dev, which is a separate repo running on Vercel.
+This fork keeps the server for authenticated connections, user lookup, extensions and telemetry. The crate name and service endpoints remain compatible with the existing deployment configuration.
 
 # Local Development
 
@@ -27,39 +25,12 @@ To use a different set of admin users, create `crates/collab/seed.json`.
 
 ```json
 {
-  "admins": ["yourgithubhere"],
-  "channels": ["zed"]
+  "admins": ["yourgithubhere"]
 }
 ```
 
-## Testing collaborative features locally
-
-In one terminal, run Zed's collaboration server and the livekit dev server:
+## Test extension queries locally
 
 ```sh
-foreman start
+cargo test -p collab --features test-support --test collab_tests -- sqlite
 ```
-
-In a second terminal, run two or more instances of Zed.
-
-```sh
-script/zed-local -2
-```
-
-This script starts one to four instances of Zed, depending on the `-2`, `-3` or `-4` flags. Each instance will be connected to the local `collab` server, signed in as a different user from `seed.json` or `seed.default.json`.
-
-# Deployment
-
-We run two instances of collab:
-
-- Staging (https://staging-collab.zed.dev)
-- Production (https://collab.zed.dev)
-
-Both of these run on the Kubernetes cluster hosted in Digital Ocean.
-
-Deployment is triggered by pushing to the `collab-staging` (or `collab-production`) tag in GitHub. The best way to do this is:
-
-- `./script/deploy-collab staging`
-- `./script/deploy-collab production`
-
-You can tell what is currently deployed with `./script/what-is-deployed`.

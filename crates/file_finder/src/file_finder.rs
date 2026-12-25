@@ -7,12 +7,9 @@ use futures::future::join_all;
 pub use open_path_prompt::OpenPathDelegate;
 
 use anyhow::Context as _;
-use channel::ChannelStore;
-use client::ChannelId;
 use collections::{HashMap, HashSet};
 use editor::Editor;
 use file_icons::FileIcons;
-use fuzzy::{StringMatch, StringMatchCandidate};
 use fuzzy_nucleo::{PathMatch, PathMatchCandidate};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
@@ -47,8 +44,8 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    MAX_RECENT_SELECTIONS, ModalView, OpenChannelNotesById, SplitDirection, Workspace,
-    item::PreviewTabsSettings, notifications::NotifyResultExt, pane,
+    MAX_RECENT_SELECTIONS, ModalView, SplitDirection, Workspace, item::PreviewTabsSettings,
+    notifications::NotifyResultExt, pane,
 };
 use zed_actions::search::ToggleIncludeIgnored;
 
@@ -326,9 +323,6 @@ impl FileFinder {
             if let Some(workspace) = delegate.workspace.upgrade()
                 && let Some(m) = delegate.matches.get(delegate.selected_index())
             {
-                if matches!(m, Match::Channel { .. }) {
-                    return;
-                }
                 let resolve_path = m.resolve_project_path(&delegate.project, cx);
                 let workspace = workspace.downgrade();
                 cx.spawn_in(window, async move |_, cx| {
@@ -402,7 +396,6 @@ pub struct FileFinderDelegate {
     file_finder: WeakEntity<FileFinder>,
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
-    channel_store: Option<Entity<ChannelStore>>,
     search_count: usize,
     search_generation: usize,
     latest_search_id: usize,
@@ -472,11 +465,6 @@ enum Match {
     },
     Search(ProjectPanelOrdMatch),
     Absolute(PathBuf),
-    Channel {
-        channel_id: ChannelId,
-        channel_name: SharedString,
-        string_match: StringMatch,
-    },
     CreateNew(ProjectPath),
 }
 
@@ -485,7 +473,7 @@ impl Match {
         match self {
             Match::History { path, .. } => Some(&path.project.path),
             Match::Search(panel_match) => Some(&panel_match.0.path),
-            Match::Absolute(_) | Match::Channel { .. } | Match::CreateNew(_) => None,
+            Match::Absolute(_) | Match::CreateNew(_) => None,
         }
     }
 
@@ -496,7 +484,7 @@ impl Match {
             Match::Search(ProjectPanelOrdMatch(path_match)) => project
                 .read(cx)
                 .absolute_path(&project_path_for_search_match(project, path_match, cx), cx),
-            Match::Channel { .. } | Match::CreateNew(_) => None,
+            Match::CreateNew(_) => None,
         }
     }
 
@@ -504,7 +492,7 @@ impl Match {
         match self {
             Match::History { panel_match, .. } => panel_match.as_ref(),
             Match::Search(panel_match) => Some(panel_match),
-            Match::Absolute(_) | Match::Channel { .. } | Match::CreateNew(_) => None,
+            Match::Absolute(_) | Match::CreateNew(_) => None,
         }
     }
 
@@ -534,7 +522,6 @@ impl Match {
             Match::Absolute(path) => {
                 return Workspace::project_path_for_path(project.clone(), path, false, cx);
             }
-            Match::Channel { .. } => return Task::ready(Err(anyhow::anyhow!("not a file"))),
         };
         Task::ready(
             project
@@ -554,7 +541,7 @@ impl SelectedMatch {
     fn new(m: Match) -> Option<Self> {
         match m {
             Match::History { .. } | Match::Search(_) | Match::Absolute(_) => Some(Self(m)),
-            Match::Channel { .. } | Match::CreateNew(_) => None,
+            Match::CreateNew(_) => None,
         }
     }
 }
@@ -745,7 +732,6 @@ impl Matches {
 
         let a_score = Self::match_score(a);
         let b_score = Self::match_score(b);
-        // When at least one side is a channel, compare by raw score.
         a_score
             .partial_cmp(&b_score)
             .unwrap_or(cmp::Ordering::Equal)
@@ -756,7 +742,6 @@ impl Matches {
             Match::History { panel_match, .. } => panel_match.as_ref().map_or(0.0, |pm| pm.0.score),
             Match::Search(pm) => pm.0.score,
             Match::Absolute(_) => 1.0,
-            Match::Channel { string_match, .. } => string_match.score,
             Match::CreateNew(_) => 0.0,
         }
     }
@@ -1073,16 +1058,10 @@ impl FileFinderDelegate {
         cx: &mut Context<FileFinder>,
     ) -> Self {
         Self::subscribe_to_updates(&project, window, cx);
-        let channel_store = if FileFinderSettings::get_global(cx).include_channels {
-            ChannelStore::try_global(cx)
-        } else {
-            None
-        };
         Self {
             file_finder,
             workspace,
             project,
-            channel_store,
             search_count: 0,
             search_generation: 0,
             latest_search_id: 0,
@@ -1153,7 +1132,7 @@ impl FileFinderDelegate {
                             let project_path = project.project_path_for_absolute_path(path, cx)?;
                             Some(FoundPath::new(project_path, path.clone()))
                         }
-                        Match::Channel { .. } | Match::CreateNew(_) => None,
+                        Match::CreateNew(_) => None,
                     }),
             )
             .filter(|path| {
@@ -1214,7 +1193,7 @@ impl FileFinderDelegate {
                 .read(cx)
                 .project_path_for_absolute_path(path, cx)
                 .is_none_or(|path| retain_path(&path)),
-            Match::Channel { .. } | Match::CreateNew(_) => true,
+            Match::CreateNew(_) => true,
         };
         self.selected_matches.retain(|entry| retain_match(&entry.0));
 
@@ -1429,68 +1408,6 @@ impl FileFinderDelegate {
                 path_style,
             );
 
-            // Add channel matches
-            if let Some(channel_store) = &self.channel_store {
-                let channel_store = channel_store.read(cx);
-                let channels: Vec<_> = channel_store.channels().cloned().collect();
-                if !channels.is_empty() {
-                    let candidates = channels
-                        .iter()
-                        .enumerate()
-                        .map(|(id, channel)| StringMatchCandidate::new(id, &channel.name));
-                    let channel_query = query.path_query();
-                    let query_lower = channel_query.to_lowercase();
-                    let mut channel_matches = Vec::new();
-                    for candidate in candidates {
-                        let channel_name = candidate.string;
-                        let name_lower = channel_name.to_lowercase();
-
-                        let mut positions = Vec::new();
-                        let mut query_idx = 0;
-                        for (name_idx, name_char) in name_lower.char_indices() {
-                            if query_idx < query_lower.len() {
-                                let query_char =
-                                    query_lower[query_idx..].chars().next().unwrap_or_default();
-                                if name_char == query_char {
-                                    positions.push(name_idx);
-                                    query_idx += query_char.len_utf8();
-                                }
-                            }
-                        }
-
-                        if query_idx == query_lower.len() {
-                            let channel = &channels[candidate.id];
-                            let score = if name_lower == query_lower {
-                                1.0
-                            } else if name_lower.starts_with(&query_lower) {
-                                0.8
-                            } else {
-                                0.5 * (query_lower.len() as f64 / name_lower.len() as f64)
-                            };
-                            channel_matches.push(Match::Channel {
-                                channel_id: channel.id,
-                                channel_name: channel.name.clone(),
-                                string_match: StringMatch {
-                                    candidate_id: candidate.id,
-                                    score,
-                                    positions,
-                                    string: channel_name,
-                                },
-                            });
-                        }
-                    }
-                    for channel_match in channel_matches {
-                        match self
-                            .matches
-                            .position(&channel_match, self.currently_opened_path.as_ref())
-                        {
-                            Ok(_duplicate) => {}
-                            Err(ix) => self.matches.matches.insert(ix, channel_match),
-                        }
-                    }
-                }
-            }
-
             let query_path = query.path_query();
             if let Ok(mut query_path) = RelPath::new(Path::new(query_path), path_style) {
                 let original_query_path = query_path.clone();
@@ -1634,16 +1551,6 @@ impl FileFinderDelegate {
                         parent.to_string_lossy().into_owned() + path_style.primary_separator()
                     }),
                     Vec::new(),
-                ),
-                Match::Channel {
-                    channel_name,
-                    string_match,
-                    ..
-                } => (
-                    channel_name.to_string(),
-                    string_match.positions.clone(),
-                    "Channel Notes".to_string(),
-                    vec![],
                 ),
                 Match::CreateNew(project_path) => (
                     format!("Create File: {}", project_path.path.display(path_style)),
@@ -1891,9 +1798,7 @@ impl FileFinderDelegate {
                     project_path_for_search_match(&self.project, &path_match.0, cx)
                         == opened.project
                 }
-                Some(Match::Absolute(..) | Match::Channel { .. } | Match::CreateNew(..)) | None => {
-                    false
-                }
+                Some(Match::Absolute(..) | Match::CreateNew(..)) | None => false,
             }
         {
             let elements_after_first = self.matches.len() - 1;
@@ -1944,15 +1849,6 @@ impl FileFinderDelegate {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-
-        // Channel matches always dismiss the finder.
-        if let Match::Channel { channel_id, .. } = &m {
-            let channel_id = channel_id.0;
-            let finder = self.file_finder.clone();
-            window.dispatch_action(OpenChannelNotesById { channel_id }.boxed_clone(), cx);
-            finder.update(cx, |_, cx| cx.emit(DismissEvent)).log_err();
-            return;
-        }
 
         // Focus the new item only when dismissing — this avoids stealing focus from the modal.
         // Always activate (make the tab current) so every opened file is visually reflected.
@@ -2010,7 +1906,6 @@ impl FileFinderDelegate {
                             .await
                     })
                 }
-                Match::Channel { .. } => unreachable!("handled above"),
             }
         });
 
@@ -2373,7 +2268,7 @@ impl PickerDelegate for FileFinderDelegate {
         let Some(m) = self.matches.get(ix).cloned() else {
             return;
         };
-        // `new` rejects channels and the `create-new` placeholder.
+        // `new` rejects the `create-new` placeholder.
         let Some(selected) = SelectedMatch::new(m) else {
             return;
         };
@@ -2504,7 +2399,6 @@ impl FileFinderDelegate {
 
         let start_icon = match path_match {
             Match::CreateNew(_) => Some(Icon::new(IconName::Plus).size(IconSize::Small)),
-            Match::Channel { .. } => Some(Icon::new(IconName::Hash).color(Color::Muted)),
             _ => maybe!({
                 if !settings.file_icons {
                     return None;
@@ -2517,7 +2411,7 @@ impl FileFinderDelegate {
         };
 
         let checkbox = checkbox.map(|checkbox| {
-            if matches!(path_match, Match::CreateNew(_) | Match::Channel { .. }) {
+            if matches!(path_match, Match::CreateNew(_)) {
                 div()
                     .flex_none()
                     .size(Checkbox::container_size())
@@ -2545,7 +2439,7 @@ impl FileFinderDelegate {
                     .size(IconSize::Small)
                     .into_any_element(),
             ),
-            Match::Search(_) | Match::Absolute(_) | Match::Channel { .. } => Some(
+            Match::Search(_) | Match::Absolute(_) => Some(
                 div()
                     .flex_none()
                     .size(IconSize::Small.rems())

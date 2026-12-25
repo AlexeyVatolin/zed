@@ -1,13 +1,9 @@
-mod buffer_tests;
-mod channel_tests;
-mod db_tests;
 mod extension_tests;
 mod migrations;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use collections::HashSet;
 use gpui::BackgroundExecutor;
 use parking_lot::Mutex;
 use rand::prelude::*;
@@ -20,7 +16,6 @@ use collab::db::*;
 
 pub struct TestDb {
     pub db: Option<Arc<Database>>,
-    pub connection: Option<sqlx::AnyConnection>,
 }
 
 impl TestDb {
@@ -37,7 +32,7 @@ impl TestDb {
         let mut db = runtime.block_on(async {
             let mut options = ConnectOptions::new(url);
             options.max_connections(5).min_connections(1);
-            let mut db = Database::new(options).await.unwrap();
+            let db = Database::new(options).await.unwrap();
             let sql = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/migrations.sqlite/20221109000000_test_schema.sql"
@@ -49,21 +44,13 @@ impl TestDb {
                 ))
                 .await
                 .unwrap();
-            db.initialize_notification_kinds().await.unwrap();
             db
         });
 
-        db.test_options = Some(DatabaseTestOptions {
-            executor,
-            runtime,
-            query_failure_probability: parking_lot::Mutex::new(0.0),
-            before_language_server_capabilities_update: parking_lot::Mutex::new(None),
-            before_optional_room_lock: parking_lot::Mutex::new(None),
-        });
+        db.test_options = Some(DatabaseTestOptions { executor, runtime });
 
         Self {
             db: Some(Arc::new(db)),
-            connection: None,
         }
     }
 
@@ -90,37 +77,23 @@ impl TestDb {
             options
                 .max_connections(5)
                 .idle_timeout(Duration::from_secs(0));
-            let mut db = Database::new(options).await.unwrap();
+            let db = Database::new(options).await.unwrap();
             let migrations_path = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
             run_database_migrations(db.options(), migrations_path)
                 .await
                 .unwrap();
-            db.initialize_notification_kinds().await.unwrap();
             db
         });
 
-        db.test_options = Some(DatabaseTestOptions {
-            executor,
-            runtime,
-            query_failure_probability: parking_lot::Mutex::new(0.0),
-            before_language_server_capabilities_update: parking_lot::Mutex::new(None),
-            before_optional_room_lock: parking_lot::Mutex::new(None),
-        });
+        db.test_options = Some(DatabaseTestOptions { executor, runtime });
 
         Self {
             db: Some(Arc::new(db)),
-            connection: None,
         }
     }
 
     pub fn db(&self) -> &Arc<Database> {
         self.db.as_ref().unwrap()
-    }
-
-    pub fn set_query_failure_probability(&self, probability: f64) {
-        let database = self.db.as_ref().unwrap();
-        let test_options = database.test_options.as_ref().unwrap();
-        *test_options.query_failure_probability.lock() = probability;
     }
 }
 
@@ -172,44 +145,4 @@ impl Drop for TestDb {
             })
         }
     }
-}
-
-#[track_caller]
-fn assert_channel_tree_matches(actual: Vec<Channel>, expected: Vec<Channel>) {
-    let expected_channels = expected.into_iter().collect::<HashSet<_>>();
-    let actual_channels = actual.into_iter().collect::<HashSet<_>>();
-    pretty_assertions::assert_eq!(expected_channels, actual_channels);
-}
-
-fn channel_tree(channels: &[(ChannelId, &[ChannelId], &'static str)]) -> Vec<Channel> {
-    use std::collections::HashMap;
-
-    let mut result = Vec::new();
-    let mut order_by_parent: HashMap<Vec<ChannelId>, i32> = HashMap::new();
-
-    for (id, parent_path, name) in channels {
-        let parent_key = parent_path.to_vec();
-        let order = if parent_key.is_empty() {
-            1
-        } else {
-            *order_by_parent
-                .entry(parent_key.clone())
-                .and_modify(|e| *e += 1)
-                .or_insert(1)
-        };
-
-        result.push(Channel {
-            id: *id,
-            name: (*name).to_owned(),
-            visibility: ChannelVisibility::Members,
-            parent_path: parent_key,
-            channel_order: order,
-        });
-    }
-
-    result
-}
-
-async fn new_test_user(db: &Arc<Database>) -> UserId {
-    db.create_user(false).await.unwrap().user_id
 }
